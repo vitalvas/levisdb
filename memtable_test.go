@@ -131,7 +131,7 @@ func TestMemtableSnapshotIteratorStable(t *testing.T) {
 	}
 
 	// Take the snapshot, then write many more keys, forcing arena growth/realloc.
-	it := m.newSnapshotIterator()
+	it := m.newSnapshotIterator(nil, nil)
 	for i := before; i < before+5000; i++ {
 		m.Put(uint64(i+1), []byte(fmt.Sprintf("key%05d", i)), []byte("v"))
 	}
@@ -148,6 +148,71 @@ func TestMemtableSnapshotIteratorStable(t *testing.T) {
 		assert.Equal(t, fmt.Sprintf("key%05d", i), keys[i])
 	}
 	require.NoError(t, it.Error())
+}
+
+func TestMemtableSnapshotIteratorRange(t *testing.T) {
+	t.Parallel()
+	m := newMemtable(5)
+	seq := uint64(0)
+	for i := 0; i < 10; i++ {
+		seq++
+		m.Put(seq, []byte(fmt.Sprintf("k%d", i)), []byte("old"))
+		seq++
+		m.del(seq, []byte(fmt.Sprintf("k%d", i)))
+	}
+
+	collect := func(it *memtableSnapshotIterator) []string {
+		var got []string
+		for it.Next() {
+			seq, _ := ikeySeqKind(it.internalKey())
+			got = append(got, fmt.Sprintf("%s@%d", ikeyUserKey(it.internalKey()), seq))
+		}
+		return got
+	}
+
+	for _, tc := range []struct {
+		name       string
+		start, end []byte
+		want       []string
+	}{
+		{"bounded keeps every version", []byte("k3"), []byte("k5"), []string{"k3@8", "k3@7", "k4@10", "k4@9"}},
+		{"start between keys", []byte("k35"), []byte("k5"), []string{"k4@10", "k4@9"}},
+		{"nil start", nil, []byte("k1"), []string{"k0@2", "k0@1"}},
+		{"nil end", []byte("k9"), nil, []string{"k9@20", "k9@19"}},
+		{"empty range", []byte("k5"), []byte("k5"), nil},
+		{"empty non-nil end matches nothing", nil, []byte{}, nil},
+		{"past every key", []byte("z"), nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, collect(m.newSnapshotIterator(tc.start, tc.end)))
+
+			reversed := collect(m.newReverseSnapshotIterator(tc.start, tc.end))
+			for i, j := 0, len(reversed)-1; i < j; i, j = i+1, j-1 {
+				reversed[i], reversed[j] = reversed[j], reversed[i]
+			}
+			assert.Equal(t, tc.want, reversed)
+		})
+	}
+
+	assert.Len(t, collect(m.newSnapshotIterator(nil, nil)), 20)
+}
+
+func BenchmarkMemtableNarrowRangeIterator(b *testing.B) {
+	m := newMemtable(1)
+	val := make([]byte, 100)
+	const n = 100000
+	for i := 0; i < n; i++ {
+		m.Put(uint64(i+1), benchKey(i), val)
+	}
+	start := benchKey(n / 2)
+	end := benchKey(n/2 + 10)
+	b.ReportAllocs()
+	for b.Loop() {
+		it := m.newSnapshotIterator(start, end)
+		for it.Next() {
+		}
+	}
 }
 
 func BenchmarkMemtablePut(b *testing.B) {

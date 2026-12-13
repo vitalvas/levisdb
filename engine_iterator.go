@@ -65,9 +65,9 @@ func (s *engineT) gatherSources(start, end []byte, descending bool) iteratorSour
 	}
 	memSource := func(m *memtableT) entrySource {
 		if descending {
-			return m.newReverseSnapshotIterator()
+			return m.newReverseSnapshotIterator(start, end)
 		}
-		return m.newSnapshotIterator()
+		return m.newSnapshotIterator(start, end)
 	}
 	g.sources = append(g.sources, memSource(s.mem))
 	g.rts = append(g.rts, s.mem.rangeTombstones()...)

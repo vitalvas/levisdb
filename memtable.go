@@ -216,15 +216,26 @@ type memtableSnapshotIterator struct {
 // node (offset >= boundary) is excluded. Reading links lock-free would race with
 // setNext, so only the offset walk is done under the lock; afterward the iterator
 // touches immutable data via the pinned arena only.
-func (m *memtableT) newSnapshotIterator() *memtableSnapshotIterator {
+//
+// Only nodes whose user key is in [start, end) are captured, every version of
+// each; a nil bound is unbounded. The walk seeks to start and stops at end, so a
+// narrow scan costs its range, not the whole memtable.
+func (m *memtableT) newSnapshotIterator(start, end []byte) *memtableSnapshotIterator {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	pinned := m.list.arena
 	boundary := uint32(len(pinned))
+	n := m.list.first()
+	if start != nil {
+		n = m.list.seek(ikeyLookupKey(nil, start, maxIKeySeq))
+	}
 	var offs []uint32
-	for n := m.list.first(); n != nilNode; n = m.list.next(n, 0) {
+	for ; n != nilNode; n = m.list.next(n, 0) {
 		if n >= boundary {
 			break // a node appended after the snapshot boundary; exclude it
+		}
+		if end != nil && bytes.Compare(ikeyUserKey(m.list.key(n)), end) >= 0 {
+			break
 		}
 		offs = append(offs, n)
 	}
@@ -237,8 +248,8 @@ func (m *memtableT) newSnapshotIterator() *memtableSnapshotIterator {
 // version first ascending, so a descending walk sees each user key's oldest
 // version first; the reverse engine iterator relies on that ordering to resolve
 // the newest visible version per key.
-func (m *memtableT) newReverseSnapshotIterator() *memtableSnapshotIterator {
-	it := m.newSnapshotIterator()
+func (m *memtableT) newReverseSnapshotIterator(start, end []byte) *memtableSnapshotIterator {
+	it := m.newSnapshotIterator(start, end)
 	it.descending = true
 	it.index = len(it.offs)
 	return it
