@@ -3,6 +3,7 @@ package levisdb
 import (
 	"encoding/binary"
 	"fmt"
+	"sort"
 	"sync"
 	"testing"
 
@@ -196,6 +197,75 @@ func TestMemtableSnapshotIteratorRange(t *testing.T) {
 	}
 
 	assert.Len(t, collect(m.newSnapshotIterator(nil, nil)), 20)
+}
+
+// The forward iterator captures offsets a chunk at a time; writes landing
+// inside the range between chunks must stay invisible to it.
+func TestMemtableSnapshotIteratorChunks(t *testing.T) {
+	t.Parallel()
+	m := newMemtable(6)
+	const n = 5 * memtableIterChunk
+	for i := range n {
+		m.Put(uint64(i+1), fmt.Appendf(nil, "key%05d", i), []byte("v"))
+	}
+	start := []byte("key00010")
+	end := fmt.Appendf(nil, "key%05d", n-10)
+	want := n - 20
+
+	it := m.newSnapshotIterator(start, end)
+	var got []string
+	for it.Next() {
+		got = append(got, string(ikeyUserKey(it.internalKey())))
+		if len(got) == 1 {
+			// Keys inside, before, and after the remaining range.
+			for i := range n {
+				m.Put(uint64(n+i+1), fmt.Appendf(nil, "key%05dx", i), []byte("new"))
+			}
+		}
+		assert.Equal(t, []byte("v"), it.Value())
+	}
+	require.Len(t, got, want)
+	for i, k := range got {
+		assert.Equal(t, fmt.Sprintf("key%05d", i+10), k)
+	}
+
+	// Taken after the writes, the reverse snapshot sees them; it spans several
+	// chunks, captured up front.
+	reversed := m.newReverseSnapshotIterator(start, end)
+	var back []string
+	for reversed.Next() {
+		back = append(back, string(ikeyUserKey(reversed.internalKey())))
+	}
+	require.Len(t, back, 2*want)
+	assert.True(t, sort.IsSorted(sort.Reverse(sort.StringSlice(back))))
+	assert.Equal(t, fmt.Sprintf("key%05dx", n-11), back[0])
+	assert.Equal(t, "key00010", back[len(back)-1])
+}
+
+func TestMemtableSnapshotIteratorConcurrentWrites(t *testing.T) {
+	t.Parallel()
+	m := newMemtable(7)
+	const n = 4 * memtableIterChunk
+	for i := range n {
+		m.Put(uint64(i+1), fmt.Appendf(nil, "key%05d", i), []byte("v"))
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 20 * n {
+			m.Put(uint64(n+i+1), fmt.Appendf(nil, "key%05dx%d", i%n, i), []byte("new"))
+		}
+	}()
+	for range 20 {
+		it := m.newSnapshotIterator(nil, nil)
+		prev := ""
+		for it.Next() {
+			k := string(ikeyUserKey(it.internalKey()))
+			assert.Greater(t, k, prev)
+			prev = k
+		}
+	}
+	<-done
 }
 
 func BenchmarkMemtableNarrowRangeIterator(b *testing.B) {

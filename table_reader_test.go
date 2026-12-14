@@ -176,6 +176,56 @@ func buildTable(t *testing.T, blockSize int, cache *blockCacheT, entries []table
 	return tr
 }
 
+func TestTableIteratorBounds(t *testing.T) {
+	t.Parallel()
+	entries := make([]tableEntry, 0, 200)
+	for i := range 200 {
+		entries = append(entries, tableEntry{fmt.Sprintf("k%03d", i), 1, ikeyKindSet, "v"})
+	}
+	tr := buildTable(t, 128, nil, entries) // small blocks -> multi-block index
+
+	collect := func(it entrySource) []string {
+		var got []string
+		for it.Next() {
+			got = append(got, string(ikeyUserKey(it.internalKey())))
+		}
+		require.NoError(t, it.Error())
+		return got
+	}
+
+	t.Run("forward starts at the block holding start", func(t *testing.T) {
+		t.Parallel()
+		got := collect(tr.newIteratorFrom([]byte("k100")))
+		require.NotEmpty(t, got)
+		assert.Greater(t, got[0], "k000", "earlier blocks skipped")
+		assert.LessOrEqual(t, got[0], "k100")
+		assert.Equal(t, "k199", got[len(got)-1])
+		assert.Contains(t, got, "k100")
+	})
+
+	t.Run("reverse starts at the block holding end", func(t *testing.T) {
+		t.Parallel()
+		got := collect(tr.newReverseIteratorTo([]byte("k100")))
+		require.NotEmpty(t, got)
+		assert.Less(t, got[0], "k199", "later blocks skipped")
+		assert.GreaterOrEqual(t, got[0], "k099")
+		assert.Equal(t, "k000", got[len(got)-1])
+		assert.Contains(t, got, "k099")
+	})
+
+	t.Run("bounds past every key", func(t *testing.T) {
+		t.Parallel()
+		assert.Empty(t, collect(tr.newIteratorFrom([]byte("z"))))
+		assert.Len(t, collect(tr.newReverseIteratorTo([]byte("z"))), 200)
+	})
+
+	t.Run("nil bounds read everything", func(t *testing.T) {
+		t.Parallel()
+		assert.Len(t, collect(tr.newIterator()), 200)
+		assert.Len(t, collect(tr.newReverseIterator()), 200)
+	})
+}
+
 func TestTableReaderHas(t *testing.T) {
 	t.Parallel()
 	entries := []tableEntry{

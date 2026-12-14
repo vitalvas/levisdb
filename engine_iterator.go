@@ -90,9 +90,9 @@ func (s *engineT) gatherSources(start, end []byte, descending bool) iteratorSour
 		}
 		g.refs = append(g.refs, t)
 		if descending {
-			g.sources = append(g.sources, t.reader.newReverseIterator())
+			g.sources = append(g.sources, t.reader.newReverseIteratorTo(end))
 		} else {
-			g.sources = append(g.sources, t.reader.newIterator())
+			g.sources = append(g.sources, t.reader.newIteratorFrom(start))
 		}
 		if trts, err := t.reader.rangeTombstones(); err != nil {
 			g.rtErr = err
@@ -104,17 +104,19 @@ func (s *engineT) gatherSources(start, end []byte, descending bool) iteratorSour
 }
 
 func (s *engineT) newRangeIteratorAt(seq uint64, start, end []byte, readTime int64) *engineIterator {
-	g := s.gatherSources(start, end, false)
+	// Cloned before gathering: the memtable iterators retain end across Next.
 	// bytes.Clone preserves the nil/non-nil distinction: a non-nil empty end
 	// bound stays non-nil (an exclusive upper bound of "" matching nothing),
 	// whereas append([]byte(nil), end...) would collapse it to nil (unbounded).
+	start, end = bytes.Clone(start), bytes.Clone(end)
+	g := s.gatherSources(start, end, false)
 	it := &engineIterator{
 		eng:      s,
 		merge:    newMergeIter(g.sources...),
 		seq:      seq,
 		readTime: readTime,
-		start:    bytes.Clone(start),
-		end:      bytes.Clone(end),
+		start:    start,
+		end:      end,
 		refs:     g.refs,
 		rts:      g.rts,
 	}

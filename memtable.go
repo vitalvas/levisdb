@@ -7,6 +7,7 @@ package levisdb
 
 import (
 	"bytes"
+	"math"
 	"sync"
 	"time"
 )
@@ -199,57 +200,92 @@ func (it *memtableIterator) Value() []byte { return it.list.value(it.n) }
 
 func (it *memtableIterator) Error() error { return nil }
 
+// memtableIterChunk is how many node offsets a forward snapshot iterator
+// captures per lock acquisition.
+const memtableIterChunk = 128
+
 type memtableSnapshotIterator struct {
-	arena      []byte   // arena backing array pinned at snapshot time
-	offs       []uint32 // node offsets present at snapshot, in ascending key order
+	m          *memtableT // source of the next chunk; nil once the walk is done
+	arena      []byte     // arena backing array pinned at snapshot time
+	boundary   uint32     // nodes at or past this offset were written after the snapshot
+	end        []byte     // exclusive user-key bound, nil for unbounded
+	resume     uint32     // first node not yet examined
+	offs       []uint32   // captured node offsets, in ascending key order
 	index      int
 	descending bool // walk offs from the tail toward the head (descending internal-key order)
 }
 
 // newSnapshotIterator captures a stable view of a (possibly still mutable)
-// memtable without copying key/value bytes. It records the node offsets present
-// now and pins the arena's backing array; the scan then runs lock-free while
-// writers keep appending. This is safe because: node data bytes are immutable
-// once written (a re-Put appends a new node, never overwrites); the arena only
-// grows by append, so a growth reallocates into a NEW array and leaves the pinned
-// one stable; and offsets are captured under the lock, so a concurrent write's
-// node (offset >= boundary) is excluded. Reading links lock-free would race with
-// setNext, so only the offset walk is done under the lock; afterward the iterator
-// touches immutable data via the pinned arena only.
+// memtable without copying key/value bytes. It pins the arena's backing array
+// and the arena length (the boundary), then captures node offsets in chunks of
+// memtableIterChunk, each under the read lock, while writers keep appending.
+// This is safe because: node data bytes are immutable once written (a re-Put
+// appends a new node, never overwrites); the arena only grows by append, so a
+// growth reallocates into a NEW array and leaves the pinned one stable; nodes
+// are never unlinked, so the resume node stays in the list; and a concurrent
+// write's node (offset >= boundary) is skipped. Reading links lock-free would
+// race with setNext, so links are followed only under the lock; the captured
+// offsets are then read lock-free via the pinned arena.
 //
 // Only nodes whose user key is in [start, end) are captured, every version of
-// each; a nil bound is unbounded. The walk seeks to start and stops at end, so a
-// narrow scan costs its range, not the whole memtable.
+// each; a nil bound is unbounded. The walk seeks to start, stops at end, and
+// captures a chunk at a time, so a scan that stops early costs what it reads,
+// not its whole range. end is retained: the caller must not modify it while
+// the iterator is in use.
 func (m *memtableT) newSnapshotIterator(start, end []byte) *memtableSnapshotIterator {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	pinned := m.list.arena
-	boundary := uint32(len(pinned))
-	n := m.list.first()
-	if start != nil {
-		n = m.list.seek(ikeyLookupKey(nil, start, maxIKeySeq))
-	}
-	var offs []uint32
-	for ; n != nilNode; n = m.list.next(n, 0) {
-		if n >= boundary {
-			break // a node appended after the snapshot boundary; exclude it
-		}
-		if end != nil && bytes.Compare(ikeyUserKey(m.list.key(n)), end) >= 0 {
-			break
-		}
-		offs = append(offs, n)
-	}
-	return &memtableSnapshotIterator{arena: pinned, offs: offs, index: -1}
+	return m.snapshot(start, end, memtableIterChunk)
 }
 
-// newReverseSnapshotIterator captures the same stable, lock-free view as
+// snapshot pins the memtable and captures the first limit offsets in [start, end).
+func (m *memtableT) snapshot(start, end []byte, limit int) *memtableSnapshotIterator {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	it := &memtableSnapshotIterator{
+		m:        m,
+		arena:    m.list.arena,
+		boundary: uint32(len(m.list.arena)),
+		end:      end,
+		resume:   m.list.first(),
+		index:    -1,
+	}
+	if start != nil {
+		it.resume = m.list.seek(ikeyLookupKey(nil, start, maxIKeySeq))
+	}
+	it.fill(limit)
+	return it
+}
+
+// fill replaces offs with up to limit captured offsets from resume onward. The
+// caller holds m.mu.
+func (it *memtableSnapshotIterator) fill(limit int) {
+	it.offs = it.offs[:0]
+	list := it.m.list
+	n := it.resume
+	for ; n != nilNode && len(it.offs) < limit; n = list.next(n, 0) {
+		if n >= it.boundary {
+			continue // a node appended after the snapshot; exclude it
+		}
+		if it.end != nil && bytes.Compare(ikeyUserKey(list.key(n)), it.end) >= 0 {
+			n = nilNode
+			break
+		}
+		it.offs = append(it.offs, n)
+	}
+	it.resume = n
+	if n == nilNode {
+		it.m = nil
+	}
+}
+
+// newReverseSnapshotIterator captures the same stable view as
 // newSnapshotIterator but emits entries in descending internal-key order (user
 // key descending, newest version of a user key last). Internal keys sort newest
 // version first ascending, so a descending walk sees each user key's oldest
 // version first; the reverse engine iterator relies on that ordering to resolve
-// the newest visible version per key.
+// the newest visible version per key. The skiplist links only forward, so the
+// whole range is captured up front.
 func (m *memtableT) newReverseSnapshotIterator(start, end []byte) *memtableSnapshotIterator {
-	it := m.newSnapshotIterator(start, end)
+	it := m.snapshot(start, end, math.MaxInt)
 	it.descending = true
 	it.index = len(it.offs)
 	return it
@@ -261,7 +297,17 @@ func (it *memtableSnapshotIterator) Next() bool {
 		return it.index >= 0
 	}
 	it.index++
-	return it.index < len(it.offs)
+	for it.index >= len(it.offs) {
+		if it.m == nil {
+			return false
+		}
+		m := it.m
+		m.mu.RLock()
+		it.fill(memtableIterChunk)
+		m.mu.RUnlock()
+		it.index = 0
+	}
+	return true
 }
 
 func (it *memtableSnapshotIterator) internalKey() []byte {

@@ -543,6 +543,7 @@ type tableIterator struct {
 	loaded  bool // whether inner points at a loaded block
 	err     error
 	lastKey []byte
+	seek    []byte // lookup key of the first block to read, nil for the first block
 
 	// win is a read-ahead window over the contiguous data region. A sequential
 	// scan (compaction, range iteration) reads many blocks in offset order, so
@@ -603,7 +604,19 @@ func (it *tableIterator) blockRaw(h blockHandle) ([]byte, error) {
 
 // NewIterator returns an iterator positioned before the first entry.
 func (tr *tableReader) newIterator() *tableIterator {
-	return &tableIterator{tr: tr, blk: -1}
+	return tr.newIteratorFrom(nil)
+}
+
+// newIteratorFrom returns an iterator that starts at the first block that may
+// hold user key start, so a range scan skips the blocks before it. Entries
+// before start in that block are still yielded; a nil start reads from the
+// first entry.
+func (tr *tableReader) newIteratorFrom(start []byte) *tableIterator {
+	it := &tableIterator{tr: tr, blk: -1}
+	if start != nil {
+		it.seek = ikeyLookupKey(nil, start, maxIKeySeq)
+	}
+	return it
 }
 
 // Next advances to the next entry and reports whether one is available.
@@ -618,6 +631,9 @@ func (it *tableIterator) Next() bool {
 			return false
 		}
 		it.meta = m
+		if it.seek != nil {
+			it.blk = m.findBlock(it.seek) - 1 // pre-incremented below
+		}
 	}
 	for {
 		if it.loaded {
@@ -695,10 +711,23 @@ type reverseTableIterator struct {
 	started bool
 	lastKey []byte
 	err     error
+	end     []byte // lookup key of the exclusive user-key upper bound, nil for none
 }
 
 func (tr *tableReader) newReverseIterator() *reverseTableIterator {
-	return &reverseTableIterator{tr: tr.newIterator()}
+	return tr.newReverseIteratorTo(nil)
+}
+
+// newReverseIteratorTo returns a reverse iterator that starts at the last block
+// that may hold a user key below end, so a range scan skips the blocks past it.
+// Entries at or past end in that block are still yielded; a nil end reads from
+// the last entry.
+func (tr *tableReader) newReverseIteratorTo(end []byte) *reverseTableIterator {
+	it := &reverseTableIterator{tr: tr.newIterator()}
+	if end != nil {
+		it.end = ikeyLookupKey(nil, end, maxIKeySeq)
+	}
+	return it
 }
 
 func (it *reverseTableIterator) Next() bool {
@@ -716,6 +745,11 @@ func (it *reverseTableIterator) Next() bool {
 	if !it.started {
 		it.started = true
 		it.blk = len(it.tr.meta.indexEnt)
+		if it.end != nil {
+			// Blocks after the first one that may hold end contain only keys at or
+			// past end. The +1 is pre-decremented below.
+			it.blk = min(it.blk, it.tr.meta.findBlock(it.end)+1)
+		}
 	}
 	for {
 		if it.loaded {
