@@ -152,7 +152,7 @@ func (w *SstFileWriter) Finish() (err error) {
 		}
 		if err != nil {
 			w.err = err
-			_ = removeFileDurable(w.path)
+			_ = removeFileDurable(w.path, false)
 		}
 	}()
 	if w.entries == 0 {
@@ -161,7 +161,7 @@ func (w *SstFileWriter) Finish() (err error) {
 	if _, err := w.tw.finish(); err != nil {
 		return err
 	}
-	return w.f.Sync()
+	return fsync(w.f, false)
 }
 
 // Close aborts an unfinished build, closing and removing its partial file.
@@ -172,7 +172,7 @@ func (w *SstFileWriter) Close() error {
 	}
 	w.closed = true
 	closeErr := w.f.Close()
-	removeErr := removeFileDurable(w.path)
+	removeErr := removeFileDurable(w.path, false)
 	if closeErr != nil {
 		return closeErr
 	}
@@ -361,7 +361,7 @@ func (db *DB) writeIngestTable(num uint32, path string, src *tableReader, seq ui
 	defer func() {
 		if !keep {
 			_ = f.Close()
-			_ = removeFileDurable(path)
+			_ = removeFileDurable(path, db.opts.NoSync)
 		}
 	}()
 
@@ -394,13 +394,13 @@ func (db *DB) writeIngestTable(num uint32, path string, src *tableReader, seq ui
 	if err != nil {
 		return nil, err
 	}
-	if err := f.Sync(); err != nil {
+	if err := fsync(f, db.opts.NoSync); err != nil {
 		return nil, err
 	}
 	if err := f.Close(); err != nil {
 		return nil, err
 	}
-	if err := syncDir(filepath.Dir(path)); err != nil {
+	if err := syncDir(filepath.Dir(path), db.opts.NoSync); err != nil {
 		return nil, err
 	}
 	meta, err := db.eng.openTableMeta(tableSpec{

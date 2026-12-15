@@ -324,23 +324,24 @@ func readKeyBound(rec []byte) ([]byte, []byte, error) {
 type manifestWriter struct {
 	file      *os.File
 	jw        *journalWriter
-	syncFile  func() error // test hook; nil uses file.Sync
+	syncFile  func() error // test hook; nil uses fsync
 	closeFile func() error // test hook; nil uses file.Close
+	noSync    bool         // Options.NoSync: no fsync at all
 	edits     int          // edits appended since creation, for rotation decisions
 	err       error        // terminal append failure; retrying past a partial tail is unsafe
 }
 
 // Create opens path for a new manifest and writes the identity edit.
-func createManifest(path string) (*manifestWriter, error) {
+func createManifest(path string, noSync bool) (*manifestWriter, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	w := &manifestWriter{file: f, jw: newJournalWriter(f)}
+	w := &manifestWriter{file: f, jw: newJournalWriter(f), noSync: noSync}
 	id := manifestEdit{HasIdentity: true}
 	if err := w.append(&id); err != nil {
 		_ = f.Close()
-		_ = removeFileDurable(path)
+		_ = removeFileDurable(path, noSync)
 		return nil, err
 	}
 	return w, nil
@@ -361,7 +362,7 @@ func (w *manifestWriter) append(e *manifestEdit) error {
 	}
 	syncFile := w.syncFile
 	if syncFile == nil {
-		syncFile = w.file.Sync
+		syncFile = func() error { return fsync(w.file, w.noSync) }
 	}
 	if err := syncFile(); err != nil {
 		w.err = err

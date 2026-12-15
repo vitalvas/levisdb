@@ -136,11 +136,13 @@ Use `DefaultOptions` and then adjust the workload-specific values. The zero
 values accepted by `Open` receive defaults, but `Dir` is required. Notable
 safety and performance controls include:
 
-- `NoSync`: skips the per-commit WAL `fsync`; a write is not crash-durable the
-  instant `Put`/`Write` returns. Durability is not left to OS page-cache eviction:
-  a levisdb-owned background goroutine blocking-fsyncs every `WALSyncInterval`
-  (default one second), so the loss window is bounded by that interval. The
-  interval must not be negative.
+- `NoSync`: skips the per-commit WAL `fsync` and never fsyncs tables, blob
+  files, manifests, `CURRENT` or directories. A write is not crash-durable the
+  instant `Put`/`Write` returns. A levisdb-owned background goroutine still
+  blocking-fsyncs the live WAL every `WALSyncInterval` (default one second), so
+  unflushed writes are lost for at most that interval. Flushed data relies on the
+  OS page cache: a power loss can lose it or leave the database unopenable. Use it
+  for tests and rebuildable data. The interval must not be negative.
 - `ReadOnly`: rejects mutations and makes no filesystem changes.
 - `DisableBlockCache`: explicitly disables decoded-block caching.
 - `TombstoneCompactionRatio`: defaults to `0.5`; set a negative value to disable
@@ -197,8 +199,8 @@ tuning can be expressed relative to it (for example
 | `MaxOpenFiles` | `1000` | Open table descriptors kept at once; negative keeps all open. |
 | `LazyTableMetadata` | `false` | Defer parsing each restored table's bloom and index to its first read, for faster open with very many tables; a corrupt metadata block in a never-read table is then detected on first read, not at open. |
 | `FDIdleTimeout` | `0` (off) | Close a table descriptor left unused this long, returning the fd to the OS; reopens on next read. |
-| `NoSync` | `false` | Skip the per-commit fsync. See [Write-ahead log](#write-ahead-log). |
-| `WALSyncInterval` | `1s` | Background fsync interval bounding the `NoSync` loss window. See [Write-ahead log](#write-ahead-log). |
+| `NoSync` | `false` | Skip every fsync except the background WAL one. See [Write-ahead log](#write-ahead-log). |
+| `WALSyncInterval` | `1s` | Background WAL fsync interval bounding the `NoSync` loss of unflushed writes. See [Write-ahead log](#write-ahead-log). |
 | `WALSegmentBytes` | `64 MiB` | Live-WAL size that triggers a checkpoint (flush + rotate + retire), bounding on-disk WAL and recovery replay. See [Write-ahead log](#write-ahead-log). |
 | `StrictWALRecovery` | `false` | Fail open on any WAL corruption instead of salvaging the prefix. |
 | `ReadOnly` | `false` | Reject writes; make no filesystem changes. |
@@ -529,7 +531,7 @@ separated value is written once no matter how deep it later sinks — its compac
 write amplification is ~1x.
 
 Blob files roll at `BlobFileSize` (default 256 MiB) and are tracked in the manifest.
-Creation is crash-safe: a blob file is fsynced and its records committed to the
+Creation is crash-safe in durable mode: a blob file is fsynced and its records committed to the
 manifest before the table that points into it, so recovery never sees a pointer to a
 missing value, and a blob written but never committed (lost to a crash) is reclaimed
 as an orphan on the next writable open.
@@ -740,7 +742,7 @@ stateDiagram-v2
 
 Every mutation is first appended to the WAL. In the default durable mode, a
 committed write survives a crash even before the memtable is flushed to a table;
-`NoSync` instead provides the bounded loss window described below.
+`NoSync` instead trades durability for speed, as described below.
 
 **Group commit.** Concurrent `Put`/`Delete`/`Write` calls are coalesced by a
 single committer into one grouped journal write and, in durable mode, one fsync,
@@ -756,11 +758,13 @@ reader never sees a batch half-applied.
 
 **Durability modes.** By default (`NoSync` false) the committer fsyncs once per
 group, so a returned write is crash-durable and the loss window is just the
-in-flight group. `NoSync` skips that per-commit fsync for throughput, but
-durability is still levisdb's responsibility, not the OS's: a background goroutine
-blocking-fsyncs every `WALSyncInterval` (default one second), so the loss window is
-bounded by that interval rather than by non-deterministic page-cache eviction. The
-interval must not be negative; zero uses the default.
+in-flight group. `NoSync` skips that per-commit fsync and every table, blob,
+manifest, `CURRENT` and directory fsync. A background goroutine still
+blocking-fsyncs the live WAL every `WALSyncInterval` (default one second), so
+unflushed writes are lost for at most that interval. Flushed data relies on the OS
+page cache: a power loss can lose it or leave the database unopenable, while a
+process crash loses nothing the OS wrote back. The interval must not be negative;
+zero uses the default.
 
 **Rotation and checkpoint.** When the live segment grows past `WALSegmentBytes`
 (default 64 MiB) the WAL rotates to a fresh segment and checkpoints: the memtable

@@ -339,13 +339,14 @@ type Options struct {
 	// enable it for idempotent or replayed write streams. Deletes and range deletes
 	// are never deduplicated.
 	Deduplication bool
-	// NoSync drops the per-commit fsync: group commit no longer fsyncs each batch.
-	// Durability is NOT left to OS page-cache eviction; instead a levisdb-owned
-	// background goroutine blocking-fsyncs the WAL every WALSyncInterval, so the
-	// crash-loss window is bounded by that interval rather than by non-deterministic
-	// OS flushing. The default (false) is durable: group commit fsyncs once per
-	// batch. Enabling NoSync trades per-op durability for throughput while keeping a
-	// bounded, predictable loss window; use for rebuildable or cache-like data.
+	// NoSync drops the per-commit fsync: group commit no longer fsyncs each batch,
+	// and tables, blob files, manifests, CURRENT and directories are never fsynced.
+	// A levisdb-owned background goroutine still blocking-fsyncs the live WAL every
+	// WALSyncInterval, which bounds the loss of writes not yet flushed. Data already
+	// flushed to tables relies on the OS page cache, so a power loss can lose it or
+	// leave the database unopenable; a process crash loses nothing the OS wrote back.
+	// The default (false) is durable: group commit fsyncs once per batch and every
+	// file is fsynced. Use NoSync for tests and rebuildable or cache-like data.
 	NoSync bool
 
 	// WALSyncInterval is the window for the levisdb-owned WAL fsync under NoSync: a

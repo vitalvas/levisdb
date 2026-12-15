@@ -87,7 +87,7 @@ func TestManifestWriteAndReplay(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "MANIFEST-00000001")
 
-	w, err := createManifest(path)
+	w, err := createManifest(path, false)
 	require.NoError(t, err)
 	require.NoError(t, w.append(&manifestEdit{
 		HasLastSeq: true,
@@ -148,14 +148,14 @@ func TestDecodeEditErrors(t *testing.T) {
 func TestCreateManifestOpenError(t *testing.T) {
 	t.Parallel()
 	// Directory does not exist, so OpenFile fails.
-	_, err := createManifest(filepath.Join(t.TempDir(), "nope", "MANIFEST-1"))
+	_, err := createManifest(filepath.Join(t.TempDir(), "nope", "MANIFEST-1"), false)
 	assert.Error(t, err)
 }
 
 func TestManifestAppendAfterClose(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "MANIFEST-00000001")
-	w, err := createManifest(path)
+	w, err := createManifest(path, false)
 	require.NoError(t, err)
 
 	// Close the underlying file so a subsequent append's Sync (or Write) fails.
@@ -196,7 +196,7 @@ func BenchmarkManifestEncodeDecode(b *testing.B) {
 
 func BenchmarkManifestReplay(b *testing.B) {
 	path := filepath.Join(b.TempDir(), "MANIFEST-bench")
-	w, err := createManifest(path)
+	w, err := createManifest(path, false)
 	require.NoError(b, err)
 	for i := 0; i < 200; i++ {
 		require.NoError(b, w.append(&manifestEdit{
@@ -277,7 +277,7 @@ func TestReplayManifestRejectsImpossibleTableHistory(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "MANIFEST-test")
-			w, err := createManifest(path)
+			w, err := createManifest(path, false)
 			require.NoError(t, err)
 			for i := range tt.edits {
 				require.NoError(t, w.append(&tt.edits[i]))

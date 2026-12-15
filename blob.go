@@ -82,6 +82,7 @@ type blobWriter struct {
 	// finished accumulates files sealed during this writer's life, with their final
 	// size, so the caller records them in the manifest.
 	finished []blobFileMeta
+	noSync   bool // Options.NoSync: no fsync at all
 }
 
 // blobFileMeta is a sealed blob file the caller must record in the manifest.
@@ -90,11 +91,11 @@ type blobFileMeta struct {
 	Size int64
 }
 
-func newBlobWriter(alloc fileAllocator, blobPath func(uint32) (string, error), rollSize int64) *blobWriter {
+func newBlobWriter(alloc fileAllocator, blobPath func(uint32) (string, error), rollSize int64, noSync bool) *blobWriter {
 	if rollSize <= 0 {
 		rollSize = DefaultBlobFileSize
 	}
-	return &blobWriter{alloc: alloc, blobPath: blobPath, rollSize: rollSize}
+	return &blobWriter{alloc: alloc, blobPath: blobPath, rollSize: rollSize, noSync: noSync}
 }
 
 // append writes value as a new record and returns a pointer to it. expiresAt is
@@ -147,14 +148,14 @@ func (w *blobWriter) sealCurrent() error {
 	size := w.offset
 	f, path, num := w.cur, w.curPath, w.curNum
 	w.cur, w.curPath, w.offset = nil, "", 0
-	if err := f.Sync(); err != nil {
+	if err := fsync(f, w.noSync); err != nil {
 		_ = f.Close()
 		return err
 	}
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := syncDir(filepath.Dir(path)); err != nil {
+	if err := syncDir(filepath.Dir(path), w.noSync); err != nil {
 		return err
 	}
 	w.finished = append(w.finished, blobFileMeta{Num: num, Size: size})
@@ -180,7 +181,7 @@ func (w *blobWriter) abandon() {
 	path := w.curPath
 	_ = w.cur.Close()
 	w.cur, w.curPath, w.offset = nil, "", 0
-	_ = removeFileDurable(path)
+	_ = removeFileDurable(path, w.noSync)
 }
 
 // blobReader reads values back from a blob file via the shared fd pool, so blob

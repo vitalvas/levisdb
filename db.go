@@ -209,13 +209,7 @@ func Open(opts Options) (*DB, error) {
 		return nil, err
 	}
 
-	var store *storageT
-	var err error
-	if opts.ReadOnly {
-		store, err = openStorageReadOnly(opts.Dir)
-	} else {
-		store, err = openStorage(opts.Dir)
-	}
+	store, err := openStorageMode(opts.Dir, opts.ReadOnly, opts.NoSync)
 	if err != nil {
 		return nil, err
 	}
@@ -634,7 +628,7 @@ func (db *DB) cleanupTables() {
 		}
 		path, err := db.store.tablePath(num)
 		if err == nil {
-			_ = removeFileDurable(path)
+			_ = removeFileDurable(path, db.opts.NoSync)
 		}
 	}
 }
@@ -662,7 +656,7 @@ func (db *DB) cleanupBlobs() {
 		}
 		path, err := db.store.blobPath(num)
 		if err == nil {
-			_ = removeFileDurable(path)
+			_ = removeFileDurable(path, db.opts.NoSync)
 		}
 	}
 }
@@ -692,6 +686,7 @@ func (db *DB) engineConfig() engineConfigT {
 		CommitBlobs: func(added []blobFileMeta) error {
 			return db.commitBlobAdd(added)
 		},
+		NoSync: db.opts.NoSync,
 	}
 }
 
@@ -774,7 +769,7 @@ func (db *DB) openWAL(startSeq uint64) error {
 	if err != nil {
 		return err
 	}
-	if err := syncDir(filepath.Dir(path)); err != nil {
+	if err := syncDir(filepath.Dir(path), db.opts.NoSync); err != nil {
 		_ = f.Close()
 		_ = db.store.removeLog(num)
 		return err
@@ -821,7 +816,7 @@ func (db *DB) newManifestWithBaseline() (*manifestWriter, uint32, error) {
 	if num == 0 {
 		return nil, 0, ErrFileNumberExhausted
 	}
-	w, err := createManifest(db.store.manifestPath(num))
+	w, err := createManifest(db.store.manifestPath(num), db.opts.NoSync)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1299,6 +1294,13 @@ func (db *DB) writeBatch(b *Batch) error {
 	// the cumulative bytes as well as each entry. Both limits keep the skiplist
 	// arena (uint32 offsets) well below 2^32.
 	var total, userBytes int64
+	// seen and rangeDels record the keys earlier ops of the batch touched, for
+	// deduplication; they stay nil when it is off.
+	var seen map[string]struct{}
+	var rangeDels []batchOp
+	if db.opts.Deduplication {
+		seen = make(map[string]struct{}, len(b.ops))
+	}
 	for _, op := range b.ops {
 		if len(op.key) == 0 {
 			return ErrEmptyKey
@@ -1317,6 +1319,9 @@ func (db *DB) writeBatch(b *Batch) error {
 				return ErrBatchTooLarge
 			}
 			entries = append(entries, walEntry{Kind: walKindRangeDelete, Key: op.key, Value: op.value})
+			if db.opts.Deduplication {
+				rangeDels = append(rangeDels, op)
+			}
 			continue
 		}
 		// Reject an entry that would approach the uint32 offset limits and
@@ -1341,8 +1346,14 @@ func (db *DB) writeBatch(b *Batch) error {
 		// key/value/ExpiresAt is byte-identical, so a caller rewriting an unchanged
 		// row (even thousands of times) adds no WAL record, memtable version, or
 		// compaction work. Only puts dedup; deletes and range deletes always apply.
-		if op.kind == EntryPut && db.opts.Deduplication && db.isDuplicatePut(op) {
-			continue
+		// The committed value predates the batch, so a put is never skipped after
+		// an earlier op of the same batch touched its key.
+		if db.opts.Deduplication {
+			touched := batchTouched(seen, rangeDels, op.key)
+			seen[string(op.key)] = struct{}{}
+			if op.kind == EntryPut && !touched && db.isDuplicatePut(op) {
+				continue
+			}
 		}
 		kind := walKind(op.kind)
 		if kind == walKindPut && op.expiresAt != 0 {
@@ -1368,6 +1379,20 @@ func (db *DB) writeBatch(b *Batch) error {
 	// denominator: disk bytes written / this.
 	db.eng.userBytesWritten.Add(userBytes)
 	return nil
+}
+
+// batchTouched reports whether an earlier op of a batch wrote key: a point op
+// recorded in seen, or a range delete covering it.
+func batchTouched(seen map[string]struct{}, rangeDels []batchOp, key []byte) bool {
+	if _, ok := seen[string(key)]; ok {
+		return true
+	}
+	for _, rd := range rangeDels {
+		if bytes.Compare(key, rd.key) >= 0 && bytes.Compare(key, rd.value) < 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // isDuplicatePut reports whether op would store a value identical to the one
@@ -1545,7 +1570,7 @@ func (db *DB) checkpointWALMode(force bool) (uint64, error) {
 	if err != nil {
 		return db.filterSafeSeq.Load(), err
 	}
-	if err := syncDir(filepath.Dir(path)); err != nil {
+	if err := syncDir(filepath.Dir(path), db.opts.NoSync); err != nil {
 		_ = f.Close()
 		_ = db.store.removeLog(num)
 		return db.filterSafeSeq.Load(), err
@@ -1554,7 +1579,7 @@ func (db *DB) checkpointWALMode(force bool) (uint64, error) {
 	oldFile, cutoff, err := db.wal.wal.rotate(f, &db.readSeq)
 	if err != nil {
 		_ = f.Close()
-		_ = removeFileDurable(path)
+		_ = removeFileDurable(path, db.opts.NoSync)
 		return db.filterSafeSeq.Load(), err
 	}
 	db.wal.file = f

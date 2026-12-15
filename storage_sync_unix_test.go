@@ -14,10 +14,10 @@ func TestSyncDir(t *testing.T) {
 	t.Parallel()
 
 	t.Run("existing directory", func(t *testing.T) {
-		require.NoError(t, syncDir(t.TempDir()))
+		require.NoError(t, syncDir(t.TempDir(), false))
 	})
 
 	t.Run("missing path errors", func(t *testing.T) {
-		assert.Error(t, syncDir(filepath.Join(t.TempDir(), "does-not-exist")))
+		assert.Error(t, syncDir(filepath.Join(t.TempDir(), "does-not-exist"), false))
 	})
 }

@@ -45,6 +45,7 @@ type storageT struct {
 	dir            string
 	lock           *os.File
 	readOnly       bool
+	noSync         bool               // Options.NoSync: no fsync at all
 	currentSyncDir func(string) error // test hook; nil uses syncDir
 }
 
@@ -64,14 +65,10 @@ func currentWasInstalled(err error) bool {
 // Open creates dir if needed and acquires an exclusive lock on it. Close must
 // be called to release the lock.
 func openStorage(dir string) (*storageT, error) {
-	return openStorageMode(dir, false)
+	return openStorageMode(dir, false, false)
 }
 
-func openStorageReadOnly(dir string) (*storageT, error) {
-	return openStorageMode(dir, true)
-}
-
-func openStorageMode(dir string, readOnly bool) (*storageT, error) {
+func openStorageMode(dir string, readOnly, noSync bool) (*storageT, error) {
 	if readOnly {
 		if _, err := os.Stat(filepath.Join(dir, currentName)); err != nil {
 			return nil, err
@@ -85,14 +82,14 @@ func openStorageMode(dir string, readOnly bool) (*storageT, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	if err := syncDir(dir); err != nil {
+	if err := syncDir(dir, noSync); err != nil {
 		return nil, err
 	}
 	lock, err := acquireLockMode(filepath.Join(dir, lockName), false)
 	if err != nil {
 		return nil, err
 	}
-	return &storageT{dir: dir, lock: lock}, nil
+	return &storageT{dir: dir, lock: lock, noSync: noSync}, nil
 }
 
 // Close releases the directory lock.
@@ -240,7 +237,7 @@ func (s *storageT) removeLog(num uint32) error {
 	if err != nil {
 		return err
 	}
-	return removeFileDurable(path)
+	return removeFileDurable(path, s.noSync)
 }
 
 // ManifestPath returns the path to a manifest file.
@@ -250,7 +247,7 @@ func (s *storageT) manifestPath(num uint32) string {
 
 // RemoveManifest deletes an obsolete manifest file after rotation.
 func (s *storageT) removeManifest(num uint32) error {
-	return removeFileDurable(s.manifestPath(num))
+	return removeFileDurable(s.manifestPath(num), s.noSync)
 }
 
 // ListManifests returns the file numbers of all manifest files present.
@@ -314,7 +311,7 @@ func (s *storageT) setCurrent(num uint32) error {
 		_ = f.Close()
 		return err
 	}
-	if err := f.Sync(); err != nil {
+	if err := fsync(f, s.noSync); err != nil {
 		_ = f.Close()
 		return err
 	}
@@ -326,7 +323,7 @@ func (s *storageT) setCurrent(num uint32) error {
 	}
 	syncCurrentDir := s.currentSyncDir
 	if syncCurrentDir == nil {
-		syncCurrentDir = syncDir
+		syncCurrentDir = func(dir string) error { return syncDir(dir, s.noSync) }
 	}
 	if err := syncCurrentDir(s.dir); err != nil {
 		return &currentInstallError{err: err}
@@ -334,11 +331,11 @@ func (s *storageT) setCurrent(num uint32) error {
 	return nil
 }
 
-func removeFileDurable(path string) error {
+func removeFileDurable(path string, noSync bool) error {
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	// Sync even when the name is already absent: a prior attempt may have
 	// removed it but failed while making that directory update durable.
-	return syncDir(filepath.Dir(path))
+	return syncDir(filepath.Dir(path), noSync)
 }

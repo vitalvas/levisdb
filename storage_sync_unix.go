@@ -4,7 +4,19 @@ package levisdb
 
 import "os"
 
-func syncDir(path string) error {
+// fsync fsyncs f unless noSync (Options.NoSync) drops every fsync.
+func fsync(f *os.File, noSync bool) error {
+	if noSync {
+		return nil
+	}
+	return f.Sync()
+}
+
+// syncDir fsyncs the directory at path unless noSync drops every fsync.
+func syncDir(path string, noSync bool) error {
+	if noSync {
+		return nil
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return err

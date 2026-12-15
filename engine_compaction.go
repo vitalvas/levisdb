@@ -1141,17 +1141,17 @@ func (s *compactionSink) finish() error {
 	out.w.setRangeTombstones(rts)
 	size, err := out.w.finish()
 	if err == nil {
-		err = out.f.Sync()
+		err = fsync(out.f, s.eng.cfg.NoSync)
 	}
 	if closeErr := out.f.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
-		_ = removeFileDurable(out.path)
+		_ = removeFileDurable(out.path, s.eng.cfg.NoSync)
 		return err
 	}
-	if err := syncDir(filepath.Dir(out.path)); err != nil {
-		_ = removeFileDurable(out.path)
+	if err := syncDir(filepath.Dir(out.path), s.eng.cfg.NoSync); err != nil {
+		_ = removeFileDurable(out.path, s.eng.cfg.NoSync)
 		return err
 	}
 	minKey, maxKey := widenBoundsForRangeDels(out.w.minUserKey(), out.w.maxUserKey(), rts)
@@ -1166,7 +1166,7 @@ func (s *compactionSink) finish() error {
 		tombstones: out.w.tombstoneCount(),
 	})
 	if err != nil {
-		_ = removeFileDurable(out.path)
+		_ = removeFileDurable(out.path, s.eng.cfg.NoSync)
 		return err
 	}
 	s.metas = append(s.metas, meta)
@@ -1176,7 +1176,7 @@ func (s *compactionSink) finish() error {
 func (s *compactionSink) fail(err error) ([]*tableMeta, mergeStats, error) {
 	if s.out != nil {
 		_ = s.out.f.Close()
-		_ = removeFileDurable(s.out.path)
+		_ = removeFileDurable(s.out.path, s.eng.cfg.NoSync)
 		s.out = nil
 	}
 	for _, meta := range s.metas {

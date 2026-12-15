@@ -135,14 +135,14 @@
 //   - Durable (NoSync false, the default): group commit fsyncs once per batch, so
 //     a returned Put/Write is crash-durable the instant it returns. The loss
 //     window on a power loss is only the in-flight group. This is the safe default.
-//   - NoSync true: the per-commit fsync is skipped for throughput. Durability is
-//     NOT handed to the OS page cache to flush whenever it likes; instead a
-//     levisdb-owned background goroutine blocking-fsyncs the WAL every
-//     WALSyncInterval (default one second). So the power-loss window is bounded to
-//     at most one interval of writes, deterministically, not by non-deterministic
-//     page-cache eviction. WALSyncInterval must not be negative (zero uses the
-//     default); a negative value is rejected because it would remove that bound.
-//     Use NoSync only for rebuildable or cache-like data.
+//   - NoSync true: the per-commit fsync is skipped for throughput, and tables,
+//     blob files, manifests, CURRENT and directories are never fsynced. A
+//     levisdb-owned background goroutine still blocking-fsyncs the live WAL every
+//     WALSyncInterval (default one second), so writes not yet flushed are lost for
+//     at most one interval. Flushed data relies on the OS page cache: a power loss
+//     can lose it or leave the database unopenable, while a process crash loses
+//     nothing the OS wrote back. WALSyncInterval must not be negative (zero uses
+//     the default). Use NoSync only for tests and rebuildable or cache-like data.
 //
 // Close and a clean shutdown flush committed writes and retire the live WAL
 // regardless of mode. A crash (process kill or power loss) relies on WAL replay on

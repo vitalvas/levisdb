@@ -39,6 +39,7 @@ type tableMeta struct {
 	lifeMu       sync.Mutex
 	refs         int
 	deleteOnZero bool
+	noSync       bool // Options.NoSync: removing the file syncs nothing
 }
 
 // mayContain reports whether key could fall within this table's recorded key
@@ -96,7 +97,7 @@ func (t *tableMeta) release(remove bool) error {
 	}
 	err := t.handle.close()
 	if deleteFile {
-		if rerr := removeFileDurable(t.path); err == nil {
+		if rerr := removeFileDurable(t.path, t.noSync); err == nil {
 			err = rerr
 		}
 	}
@@ -144,6 +145,8 @@ type engineConfigT struct {
 	// flush/compaction install makes the referencing tables visible. Nil during
 	// recovery and for direct engine users, which install without a manifest.
 	CommitBlobs func(added []blobFileMeta) error
+	// NoSync drops every table, blob and directory fsync (Options.NoSync).
+	NoSync bool
 }
 
 // valueSeparationOn reports whether this engine separates large values into blob
@@ -869,7 +872,7 @@ func (s *engineT) Flush() error {
 	// files via bw; smaller values stay inline. bw is nil when the feature is off.
 	var bw *blobWriter
 	if s.valueSeparationOn() {
-		bw = newBlobWriter(s.alloc, s.cfg.blobPath, s.cfg.BlobFileSize)
+		bw = newBlobWriter(s.alloc, s.cfg.blobPath, s.cfg.BlobFileSize, s.cfg.NoSync)
 	}
 	meta, err := s.writeTable(tableWriteJob{
 		num:  num,
@@ -990,7 +993,7 @@ func (s *engineT) writeTable(j tableWriteJob) (*tableMeta, error) {
 	defer func() {
 		if !keep {
 			_ = f.Close()
-			_ = removeFileDurable(path)
+			_ = removeFileDurable(path, s.cfg.NoSync)
 		}
 	}()
 	// A flush writes a fresh L0 table, never the bottom tier, so it uses the
@@ -1019,7 +1022,7 @@ func (s *engineT) writeTable(j tableWriteJob) (*tableMeta, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := f.Sync(); err != nil {
+	if err := fsync(f, s.cfg.NoSync); err != nil {
 		return nil, err
 	}
 	// Close the write descriptor; reads go through the pooled read handle so
@@ -1027,7 +1030,7 @@ func (s *engineT) writeTable(j tableWriteJob) (*tableMeta, error) {
 	if err := f.Close(); err != nil {
 		return nil, err
 	}
-	if err := syncDir(filepath.Dir(path)); err != nil {
+	if err := syncDir(filepath.Dir(path), s.cfg.NoSync); err != nil {
 		return nil, err
 	}
 	// The recorded key bounds must span both point entries and range tombstones,
@@ -1128,6 +1131,7 @@ func (s *engineT) openTableMeta(spec tableSpec) (*tableMeta, error) {
 		entries:    spec.entries,
 		tombstones: spec.tombstones,
 		refs:       1,
+		noSync:     s.cfg.NoSync,
 	}, nil
 }
 

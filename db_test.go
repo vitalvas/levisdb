@@ -143,6 +143,26 @@ func TestDeduplicationSkipsUnchangedPuts(t *testing.T) {
 		assert.Equal(t, []byte("v"), v.Value)
 	})
 
+	t.Run("put after an earlier op of the same batch writes", func(t *testing.T) {
+		db := openTestDB(t, dedupOn)
+		for _, k := range []string{"del", "put", "range"} {
+			require.NoError(t, db.Put(PutOptions{Key: []byte(k), Value: []byte("v")}))
+		}
+		var b Batch
+		b.Delete([]byte("del"))
+		b.Put(PutOptions{Key: []byte("del"), Value: []byte("v")})
+		b.Put(PutOptions{Key: []byte("put"), Value: []byte("w")})
+		b.Put(PutOptions{Key: []byte("put"), Value: []byte("v")})
+		b.DeleteRange([]byte("r"), []byte("s"))
+		b.Put(PutOptions{Key: []byte("range"), Value: []byte("v")})
+		require.NoError(t, db.Write(&b))
+		for _, k := range []string{"del", "put", "range"} {
+			v, err := db.Get([]byte(k))
+			require.NoError(t, err, k)
+			assert.Equal(t, []byte("v"), v.Value, k)
+		}
+	})
+
 	t.Run("a changed field writes", func(t *testing.T) {
 		db := openTestDB(t, dedupOn)
 		require.NoError(t, db.Put(PutOptions{Key: []byte("k"), Value: []byte("v"), ExpiresAt: expiresAt}))
