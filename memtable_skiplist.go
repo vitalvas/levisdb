@@ -137,13 +137,14 @@ func (s *skiplist) randomHeight() int {
 }
 
 // findGE returns the offset of the first node whose key is >= key, filling prev
-// with the predecessor offset at each level (used for insertion).
+// with the predecessor offset at each level (used for insertion). A nil target
+// is past the last internal key, for starting an unbounded reverse scan.
 func (s *skiplist) findGE(key []byte, prev *[maxHeight]uint32) uint32 {
 	x := s.head
 	for level := s.height - 1; level >= 0; level-- {
 		for {
 			nxt := s.next(x, level)
-			if nxt == nilNode || ikeyCompare(s.key(nxt), key) >= 0 {
+			if nxt == nilNode || (key != nil && ikeyCompare(s.key(nxt), key) >= 0) {
 				break
 			}
 			x = nxt

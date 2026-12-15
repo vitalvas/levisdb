@@ -48,12 +48,6 @@ func succ(p []byte) []byte {
 	return nil
 }
 
-// DBIterator is the Iterator returned by NewIterator, NewRangeIterator, and the
-// snapshot iterators. Obtain one through those methods rather than constructing it
-// directly. It wraps the engine iterator to manage the snapshot pin and iterator-
-// time lifecycle and to hand out stable key/value copies. TTL is evaluated at
-// iterator creation, so a long scan is internally consistent even if a value's
-// deadline passes while it runs.
 // engineIter is the method surface shared by the forward engineIterator and the
 // reverseEngineIterator, so DBIterator wraps either direction without
 // duplicating the pin/lifecycle management.
@@ -66,20 +60,27 @@ type engineIter interface {
 	Close() error
 }
 
+// Both engine directions can determine whether a value is needed before
+// fetching it from a blob file.
+type iterListing struct {
+	prefixLen int
+	delimiter []byte
+}
+
+// DBIterator is the Iterator returned by DB and Snapshot. It pins the sequence
+// and TTL view at creation for the entire scan, including subtree skips.
 type DBIterator struct {
 	src         engineIter
-	eng         *engineT
+	db          *DB
 	reverse     bool
 	lo          []byte
 	hi          []byte
-	prefixLen   int
-	delimiter   []byte
+	listing     iterListing
 	isPrefix    bool
 	curK        []byte
 	curV        []byte
 	curExpiry   int64
 	err         error
-	snaps       *snapshots
 	seq         uint64
 	readTime    int64
 	pinReleased bool
@@ -92,34 +93,37 @@ func (db *DB) newIterator(seq uint64, opts IterOptions, reverse bool) *DBIterato
 	db.snaps.acquireIteratorTime(readTime)
 	lo, hi := opts.bounds()
 	it := &DBIterator{
-		eng:       db.eng,
-		reverse:   reverse,
-		lo:        bytes.Clone(lo),
-		hi:        bytes.Clone(hi),
-		prefixLen: len(opts.Prefix),
-		delimiter: bytes.Clone(opts.Delimiter),
-		snaps:     db.snaps,
-		seq:       seq,
-		readTime:  readTime,
+		db:       db,
+		reverse:  reverse,
+		listing:  iterListing{prefixLen: len(opts.Prefix), delimiter: bytes.Clone(opts.Delimiter)},
+		seq:      seq,
+		readTime: readTime,
 	}
-	it.open(it.lo, it.hi)
+	it.open(lo, hi)
 	return it
 }
 
 // open starts an engine iterator over [start, end) in the iterator's direction.
 // Every engine iterator of one DBIterator reads at the same seq and readTime,
-// whose pins the DBIterator holds, so all of them see the same data.
+// whose pins the DBIterator holds. The caller holds db.mu for reading.
 func (it *DBIterator) open(start, end []byte) {
 	if it.reverse {
-		it.src = it.eng.newReverseRangeIteratorAt(it.seq, start, end, it.readTime)
+		src := it.db.eng.newReverseRangeIteratorAt(it.seq, start, end, it.readTime)
+		src.listing = it.listing
+		it.src, it.lo = src, src.start
 		return
 	}
-	it.src = it.eng.newRangeIteratorAt(it.seq, start, end, it.readTime)
+	src := it.db.eng.newRangeIteratorAt(it.seq, start, end, it.readTime)
+	src.listing = it.listing
+	it.src, it.hi = src, src.end
 }
 
 // Next advances to the next key or common prefix and reports whether one exists.
 func (it *DBIterator) Next() bool {
-	if it.err != nil || (it.isPrefix && !it.skipSubtree()) {
+	if it.pinReleased {
+		return false
+	}
+	if it.isPrefix && !it.skipSubtree() {
 		it.releasePin()
 		return false
 	}
@@ -131,14 +135,19 @@ func (it *DBIterator) Next() bool {
 		return false
 	}
 	k := it.src.Key()
-	if n := it.commonPrefixLen(k); n > 0 {
+	if n := it.listing.commonPrefixLen(k); n > 0 {
+		// Keep the resume bound independent of the caller-visible Key buffer.
+		if it.reverse {
+			it.hi = bytes.Clone(k[:n])
+		} else {
+			it.lo = succ(k[:n])
+		}
 		it.isPrefix = true
 		it.curK = append(it.curK[:0], k[:n]...)
 		it.curV = nil
 		it.curExpiry = 0
 		return true
 	}
-	it.isPrefix = false
 	it.curK = append(it.curK[:0], k...)
 	it.curV = append(it.curV[:0], it.src.Value()...)
 	it.curExpiry = it.src.valueExpiresAt()
@@ -147,7 +156,7 @@ func (it *DBIterator) Next() bool {
 
 // commonPrefixLen returns the length of the common prefix k rolls up into, or 0
 // when k is reported as itself. Every key in the bounds starts with Prefix.
-func (it *DBIterator) commonPrefixLen(k []byte) int {
+func (it iterListing) commonPrefixLen(k []byte) int {
 	if len(it.delimiter) == 0 {
 		return 0
 	}
@@ -158,24 +167,25 @@ func (it *DBIterator) commonPrefixLen(k []byte) int {
 	return it.prefixLen + i + len(it.delimiter)
 }
 
-// skipSubtree replaces the engine iterator with one that starts past the subtree
-// of the common prefix in curK, so none of its keys is read. Every key of the
-// subtree lies in [curK, succ(curK)). It reports false when no key can follow.
+// skipSubtree resumes outside [prefix, succ(prefix)) in the scan direction.
 func (it *DBIterator) skipSubtree() bool {
+	it.isPrefix = false
 	if err := it.src.Close(); err != nil {
 		it.err = err
 		return false
 	}
-	if it.reverse {
-		// The memtable sources keep the bound, and curK is reused.
-		it.open(it.lo, bytes.Clone(it.curK))
-		return true
-	}
-	start := succ(it.curK)
-	if start == nil {
+	if (!it.reverse && it.lo == nil) || (it.hi != nil && bytes.Compare(it.lo, it.hi) >= 0) {
 		return false
 	}
-	it.open(start, it.hi)
+	// Close drops the engine's table set. Reopening after that would silently
+	// truncate the listing or expose keys hidden by on-disk tombstones.
+	it.db.mu.RLock()
+	defer it.db.mu.RUnlock()
+	if it.db.closed {
+		it.err = ErrClosed
+		return false
+	}
+	it.open(it.lo, it.hi)
 	return true
 }
 
@@ -197,7 +207,7 @@ func (it *DBIterator) Close() error {
 func (it *DBIterator) releasePin() {
 	if !it.pinReleased {
 		it.pinReleased = true
-		it.snaps.release(it.seq)
-		it.snaps.releaseIteratorTime(it.readTime)
+		it.db.snaps.release(it.seq)
+		it.db.snaps.releaseIteratorTime(it.readTime)
 	}
 }

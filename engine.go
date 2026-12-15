@@ -54,11 +54,11 @@ func (t *tableMeta) mayContain(key []byte) bool {
 	return true
 }
 
-// overlapsRange reports whether this table's key range intersects [start, end].
+// overlapsRange reports whether this table's key range intersects [start, end).
 // Either bound may be nil (unbounded on that side). Unknown table bounds
 // conservatively return true.
 func (t *tableMeta) overlapsRange(start, end []byte) bool {
-	if end != nil && t.minKey != nil && bytes.Compare(t.minKey, end) > 0 {
+	if end != nil && t.minKey != nil && bytes.Compare(t.minKey, end) >= 0 {
 		return false
 	}
 	if start != nil && t.maxKey != nil && bytes.Compare(t.maxKey, start) < 0 {

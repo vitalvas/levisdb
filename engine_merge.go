@@ -17,10 +17,9 @@ type entrySource interface {
 // version first, a consumer that keeps the first entry per user key sees the
 // newest write, which is how compaction collapses versions.
 type mergeIter struct {
-	h      mergeHeap
-	curKey []byte
-	curVal []byte
-	err    error
+	h       mergeHeap
+	started bool
+	err     error
 }
 
 // newReverseMergeIter builds a merger that emits entries in descending
@@ -61,33 +60,27 @@ func (m *mergeIter) Next() bool {
 	if m.err != nil || len(m.h.sources) == 0 {
 		return false
 	}
-	// Copy the current entry into our own buffers before advancing. The source's
-	// key/value slices point into its block payload, which a source may reuse
-	// across a block boundary when it advances (table iterators decompress into a
-	// reused scratch buffer), so holding the raw slices across top.src.Next would
-	// read overwritten bytes.
+	// Sources are already primed. Leave the winner in place until the caller
+	// actually requests another entry. Its buffers stay valid without a copy,
+	// and stopping at a common prefix avoids reading the next data block.
+	if !m.started {
+		m.started = true
+		return true
+	}
 	top := m.h.sources[0]
-	m.curKey = append(m.curKey[:0], top.key...)
-	m.curVal = append(m.curVal[:0], top.val...)
-
-	// Advance the source and update its heap node in place rather than
-	// allocating a new mergeSource on every step; a compaction calls Next
-	// millions of times.
 	if top.src.Next() {
 		top.key = top.src.internalKey()
 		top.val = top.src.Value()
 		heap.Fix(&m.h, 0)
 	} else {
-		if err := top.src.Error(); err != nil && m.err == nil {
-			m.err = err
-		}
+		m.err = top.src.Error()
 		heap.Pop(&m.h)
 	}
-	return true
+	return m.err == nil && len(m.h.sources) != 0
 }
 
-func (m *mergeIter) internalKey() []byte { return m.curKey }
-func (m *mergeIter) Value() []byte       { return m.curVal }
+func (m *mergeIter) internalKey() []byte { return m.h.sources[0].key }
+func (m *mergeIter) Value() []byte       { return m.h.sources[0].val }
 func (m *mergeIter) Error() error        { return m.err }
 
 // mergeHeap orders sources by internal key: ascending by default, or descending

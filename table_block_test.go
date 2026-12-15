@@ -176,7 +176,7 @@ func BenchmarkDataBlockIterReverse(b *testing.B) {
 }
 
 // TestDataBlockIterKeyStableAcrossOneAdvance verifies the one-advance stability
-// contract mergeIter relies on: the key from before an advance stays valid
+// contract: the key from before an advance stays valid
 // through the next next() call (double-buffering), even though keys are
 // reconstructed from the previous key's prefix.
 func TestDataBlockIterKeyStableAcrossOneAdvance(t *testing.T) {
@@ -190,7 +190,7 @@ func TestDataBlockIterKeyStableAcrossOneAdvance(t *testing.T) {
 	it := newDataBlockIter(b.finish())
 
 	require.True(t, it.next())
-	prev := it.key // capture, then advance once (as mergeIter does)
+	prev := it.key
 	require.True(t, it.next())
 	// prev must still read as the first key despite the reconstruction advance.
 	assert.Equal(t, "aaaa", string(prev), "key stays valid across one advance")

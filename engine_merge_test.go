@@ -59,6 +59,13 @@ func TestMergeIter(t *testing.T) {
 		assert.Equal(t, []string{"a=1", "b=2"}, drainMerge(m))
 	})
 
+	t.Run("stopping on a prefix does not read ahead", func(t *testing.T) {
+		s := srcFrom(1, [2]string{"a/1", "v"}, [2]string{"a/2", "skipped"})
+		m := newMergeIter(s)
+		require.True(t, m.Next())
+		require.Equal(t, 1, s.i)
+	})
+
 	t.Run("interleaves disjoint sources in order", func(t *testing.T) {
 		a := srcFrom(1, [2]string{"a", "1"}, [2]string{"c", "3"})
 		b := srcFrom(1, [2]string{"b", "2"}, [2]string{"d", "4"})
@@ -142,7 +149,7 @@ func BenchmarkMergeIterNext(b *testing.B) {
 // kind) but different values is an impossible-under-normal-operation anomaly that
 // writeMerged must reject. A regression here is silent data corruption: the check
 // compares against lastValue, which must be an owned copy - if it aliases the
-// merge iterator's reused curVal buffer, the comparison is buffer-vs-itself and
+// source's reused block buffer, the comparison is buffer-vs-itself and
 // always passes, swallowing the conflict.
 func TestWriteMergedDetectsSameSeqValueConflict(t *testing.T) {
 	t.Parallel()

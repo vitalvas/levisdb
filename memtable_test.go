@@ -229,12 +229,18 @@ func TestMemtableSnapshotIteratorChunks(t *testing.T) {
 		assert.Equal(t, fmt.Sprintf("key%05d", i+10), k)
 	}
 
-	// Taken after the writes, the reverse snapshot sees them; it spans several
-	// chunks, captured up front.
+	// Taken after the writes, the reverse snapshot sees them, but excludes
+	// subsequent inserts even when they fall in a chunk yet to be read.
 	reversed := m.newReverseSnapshotIterator(start, end)
+	require.Less(t, len(reversed.offs), want, "a reverse seek must not gather the entire range")
 	var back []string
 	for reversed.Next() {
 		back = append(back, string(ikeyUserKey(reversed.internalKey())))
+		if len(back) == 1 {
+			for i := range n {
+				m.Put(uint64(2*n+i+1), fmt.Appendf(nil, "key%05dy", i), []byte("later"))
+			}
+		}
 	}
 	require.Len(t, back, 2*want)
 	assert.True(t, sort.IsSorted(sort.Reverse(sort.StringSlice(back))))
@@ -262,6 +268,13 @@ func TestMemtableSnapshotIteratorConcurrentWrites(t *testing.T) {
 		for it.Next() {
 			k := string(ikeyUserKey(it.internalKey()))
 			assert.Greater(t, k, prev)
+			prev = k
+		}
+		rev := m.newReverseSnapshotIterator(nil, nil)
+		prev = "z"
+		for rev.Next() {
+			k := string(ikeyUserKey(rev.internalKey()))
+			assert.Less(t, k, prev)
 			prev = k
 		}
 	}

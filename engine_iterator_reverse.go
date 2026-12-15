@@ -23,6 +23,7 @@ type reverseEngineIterator struct {
 	merge     *mergeIter
 	seq       uint64
 	readTime  int64
+	listing   iterListing
 	start     []byte // inclusive lower bound, nil for unbounded
 	end       []byte // exclusive upper bound, nil for unbounded
 	key       []byte
@@ -32,26 +33,29 @@ type reverseEngineIterator struct {
 	refs      []*tableMeta
 
 	// Accumulator for the user key currently being resolved.
-	accActive bool   // an accumulation is in progress for accKey
-	accKey    []byte // user key being accumulated
-	accValRaw []byte // raw stored value of the newest visible version so far
-	accKind   ikeyKind
-	accSeq    uint64
-	accHas    bool // a visible version has been recorded for accKey
+	accKeyOnly bool   // a common prefix only needs visibility metadata
+	accActive  bool   // an accumulation is in progress for accKey
+	accKey     []byte // user key being accumulated
+	accValRaw  []byte // raw stored value of the newest visible version so far
+	accKind    ikeyKind
+	accSeq     uint64
+	accHas     bool // a visible version has been recorded for accKey
 
 	err    error
 	closed bool
 }
 
 func (s *engineT) newReverseRangeIteratorAt(seq uint64, start, end []byte, readTime int64) *reverseEngineIterator {
+	// Reverse memtable sources retain the lower bound across refills.
+	start, end = bytes.Clone(start), bytes.Clone(end)
 	g := s.gatherSources(start, end, true)
 	it := &reverseEngineIterator{
 		eng:      s,
 		merge:    newReverseMergeIter(g.sources...),
 		seq:      seq,
 		readTime: readTime,
-		start:    bytes.Clone(start),
-		end:      bytes.Clone(end),
+		start:    start,
+		end:      end,
 		rts:      g.rts,
 		refs:     g.refs,
 	}
@@ -92,6 +96,9 @@ func (it *reverseEngineIterator) Next() bool {
 		// A new (smaller) user key: finalize the one we were accumulating first.
 		if it.accActive && !bytes.Equal(user, it.accKey) {
 			emit := it.finalizeAcc()
+			if it.err != nil {
+				return false
+			}
 			it.startAcc(user)
 			it.recordVersion(kseq, kind)
 			if emit {
@@ -119,6 +126,7 @@ func (it *reverseEngineIterator) Next() bool {
 // startAcc begins accumulating a new user key, clearing any prior version state.
 func (it *reverseEngineIterator) startAcc(user []byte) {
 	it.accActive = true
+	it.accKeyOnly = it.listing.commonPrefixLen(user) > 0
 	it.accKey = append(it.accKey[:0], user...)
 	it.accHas = false
 	it.accSeq = 0
@@ -131,7 +139,16 @@ func (it *reverseEngineIterator) recordVersion(kseq uint64, kind ikeyKind) {
 	if kseq > it.seq {
 		return // newer than the snapshot: invisible
 	}
-	it.accValRaw = append(it.accValRaw[:0], it.merge.Value()...)
+	raw := it.merge.Value()
+	if it.accKeyOnly {
+		switch kind {
+		case ikeyKindSet:
+			raw = nil
+		case ikeyKindSetTTL:
+			raw = raw[:min(len(raw), expiryPrefixLen)]
+		}
+	}
+	it.accValRaw = append(it.accValRaw[:0], raw...)
 	it.accKind = kind
 	it.accSeq = kseq
 	it.accHas = true
@@ -162,39 +179,14 @@ func (it *reverseEngineIterator) resolveDecided() bool {
 	if rangeDeleted(it.rts, it.accKey, it.accSeq, it.seq) {
 		return false
 	}
-	value := it.accValRaw
-	var entryExpiry int64
-	switch it.accKind {
-	case ikeyKindBlobRef:
-		ptr, derr := decodeBlobPointer(value)
-		if derr != nil {
-			it.err = fmt.Errorf("iterator: %w", derr)
-			_ = it.Close()
-			return false
-		}
-		if ptr.expiresAt != 0 && ptr.expiresAt <= it.readTime {
-			return false
-		}
-		resolved, rerr := it.eng.resolveBlob(ptr)
-		if rerr != nil {
-			it.err = fmt.Errorf("iterator: %w", rerr)
-			_ = it.Close()
-			return false
-		}
-		value = resolved
-		entryExpiry = ptr.expiresAt
-	case ikeyKindSetTTL:
-		decoded, expiresAt, err := decodeExpiringValue(value)
-		if err != nil {
-			it.err = fmt.Errorf("iterator: %w", err)
-			_ = it.Close()
-			return false
-		}
-		if expiresAt <= it.readTime {
-			return false
-		}
-		value = decoded
-		entryExpiry = expiresAt
+	value, entryExpiry, live, err := it.eng.iteratorValue(it.accKind, it.accValRaw, it.readTime, it.accKeyOnly)
+	if err != nil {
+		it.err = fmt.Errorf("iterator: %w", err)
+		_ = it.Close()
+		return false
+	}
+	if !live {
+		return false
 	}
 	it.key = append(it.key[:0], it.accKey...)
 	it.value = append(it.value[:0], value...)

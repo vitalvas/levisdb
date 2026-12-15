@@ -7,7 +7,6 @@ package levisdb
 
 import (
 	"bytes"
-	"math"
 	"sync"
 	"time"
 )
@@ -208,7 +207,8 @@ type memtableSnapshotIterator struct {
 	m          *memtableT // source of the next chunk; nil once the walk is done
 	arena      []byte     // arena backing array pinned at snapshot time
 	boundary   uint32     // nodes at or past this offset were written after the snapshot
-	end        []byte     // exclusive user-key bound, nil for unbounded
+	start      []byte     // inclusive user-key bound for reverse walks
+	end        []byte     // exclusive upper bound (internal key on reverse walks)
 	resume     uint32     // first node not yet examined
 	offs       []uint32   // captured node offsets, in ascending key order
 	index      int
@@ -233,11 +233,6 @@ type memtableSnapshotIterator struct {
 // not its whole range. end is retained: the caller must not modify it while
 // the iterator is in use.
 func (m *memtableT) newSnapshotIterator(start, end []byte) *memtableSnapshotIterator {
-	return m.snapshot(start, end, memtableIterChunk)
-}
-
-// snapshot pins the memtable and captures the first limit offsets in [start, end).
-func (m *memtableT) snapshot(start, end []byte, limit int) *memtableSnapshotIterator {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	it := &memtableSnapshotIterator{
@@ -251,17 +246,17 @@ func (m *memtableT) snapshot(start, end []byte, limit int) *memtableSnapshotIter
 	if start != nil {
 		it.resume = m.list.seek(ikeyLookupKey(nil, start, maxIKeySeq))
 	}
-	it.fill(limit)
+	it.fill()
 	return it
 }
 
-// fill replaces offs with up to limit captured offsets from resume onward. The
+// fill replaces offs with up to memtableIterChunk offsets from resume onward. The
 // caller holds m.mu.
-func (it *memtableSnapshotIterator) fill(limit int) {
+func (it *memtableSnapshotIterator) fill() {
 	it.offs = it.offs[:0]
 	list := it.m.list
 	n := it.resume
-	for ; n != nilNode && len(it.offs) < limit; n = list.next(n, 0) {
+	for ; n != nilNode && len(it.offs) < memtableIterChunk; n = list.next(n, 0) {
 		if n >= it.boundary {
 			continue // a node appended after the snapshot; exclude it
 		}
@@ -282,19 +277,65 @@ func (it *memtableSnapshotIterator) fill(limit int) {
 // key descending, newest version of a user key last). Internal keys sort newest
 // version first ascending, so a descending walk sees each user key's oldest
 // version first; the reverse engine iterator relies on that ordering to resolve
-// the newest visible version per key. The skiplist links only forward, so the
-// whole range is captured up front.
+// the newest visible version per key. The iterator retains start.
 func (m *memtableT) newReverseSnapshotIterator(start, end []byte) *memtableSnapshotIterator {
-	it := m.snapshot(start, end, math.MaxInt)
-	it.descending = true
-	it.index = len(it.offs)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	it := &memtableSnapshotIterator{
+		m:          m,
+		arena:      m.list.arena,
+		boundary:   uint32(len(m.list.arena)),
+		start:      start,
+		descending: true,
+	}
+	if end != nil {
+		it.end = ikeyLookupKey(nil, end, maxIKeySeq)
+	}
+	it.fillReverse()
 	return it
+}
+
+// The skiplist links only forward. Seek to the last level-3 node below end
+// and walk forward from there to collect a short run (about branching^3 nodes
+// on average). Use its first internal key as the next exclusive end so even a
+// run of versions spanning chunks is visited exactly once. Caller holds m.mu.
+func (it *memtableSnapshotIterator) fillReverse() {
+	list := it.m.list
+	var prev [maxHeight]uint32
+	stop := list.findGE(it.end, &prev)
+	first := prev[3]
+	if first == nilNode || first == list.head {
+		first = list.first()
+		it.m = nil
+	} else {
+		it.end = list.key(first)
+	}
+	it.offs = it.offs[:0]
+	for n := first; n != stop; n = list.next(n, 0) {
+		if bytes.Compare(ikeyUserKey(list.key(n)), it.start) < 0 {
+			it.m = nil
+			continue
+		}
+		if n < it.boundary {
+			it.offs = append(it.offs, n)
+		}
+	}
+	it.index = len(it.offs)
 }
 
 func (it *memtableSnapshotIterator) Next() bool {
 	if it.descending {
+		for it.index == 0 {
+			if it.m == nil {
+				return false
+			}
+			m := it.m
+			m.mu.RLock()
+			it.fillReverse()
+			m.mu.RUnlock()
+		}
 		it.index--
-		return it.index >= 0
+		return true
 	}
 	it.index++
 	for it.index >= len(it.offs) {
@@ -303,7 +344,7 @@ func (it *memtableSnapshotIterator) Next() bool {
 		}
 		m := it.m
 		m.mu.RLock()
-		it.fill(memtableIterChunk)
+		it.fill()
 		m.mu.RUnlock()
 		it.index = 0
 	}

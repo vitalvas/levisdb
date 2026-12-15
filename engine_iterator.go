@@ -15,6 +15,7 @@ type engineIterator struct {
 	merge     *mergeIter
 	seq       uint64
 	readTime  int64
+	listing   iterListing
 	start     []byte // inclusive lower bound, nil for unbounded
 	end       []byte // exclusive upper bound, nil for unbounded
 	key       []byte
@@ -57,6 +58,9 @@ type iteratorSources struct {
 // of each so the merge receives descending internal keys. It acquires a ref on
 // each table it includes (released via the returned refs).
 func (s *engineT) gatherSources(start, end []byte, descending bool) iteratorSources {
+	if end != nil && bytes.Compare(start, end) >= 0 {
+		return iteratorSources{}
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	g := iteratorSources{
@@ -80,8 +84,7 @@ func (s *engineT) gatherSources(start, end []byte, descending bool) iteratorSour
 		g.rts = append(g.rts, recovered.rangeTombstones()...)
 	}
 	for _, t := range s.tables {
-		// Skip a table whose key range does not intersect [start, end); end is
-		// treated inclusively here, which is conservative (never wrongly skipped).
+		// A reverse skip can put end exactly at the skipped table's first key.
 		if !t.overlapsRange(start, end) {
 			continue
 		}
@@ -172,40 +175,14 @@ func (it *engineIterator) Next() bool {
 		if rangeDeleted(it.rts, user, kseq, it.seq) {
 			continue
 		}
-		value := it.merge.Value()
-		var entryExpiry int64
-		switch kind {
-		case ikeyKindBlobRef:
-			ptr, derr := decodeBlobPointer(value)
-			if derr != nil {
-				it.err = fmt.Errorf("iterator: %w", derr)
-				_ = it.Close()
-				return false
-			}
-			if ptr.expiresAt != 0 && ptr.expiresAt <= it.readTime {
-				continue
-			}
-			resolved, rerr := it.eng.resolveBlob(ptr)
-			if rerr != nil {
-				it.err = fmt.Errorf("iterator: %w", rerr)
-				_ = it.Close()
-				return false
-			}
-			value = resolved
-			entryExpiry = ptr.expiresAt
-		case ikeyKindSetTTL:
-			var expiresAt int64
-			var err error
-			value, expiresAt, err = decodeExpiringValue(value)
-			if err != nil {
-				it.err = fmt.Errorf("iterator: %w", err)
-				_ = it.Close()
-				return false
-			}
-			if expiresAt <= it.readTime {
-				continue
-			}
-			entryExpiry = expiresAt
+		value, entryExpiry, live, err := it.eng.iteratorValue(kind, it.merge.Value(), it.readTime, it.listing.commonPrefixLen(user) > 0)
+		if err != nil {
+			it.err = fmt.Errorf("iterator: %w", err)
+			_ = it.Close()
+			return false
+		}
+		if !live {
+			continue
 		}
 		// Return the merge iterator's buffers directly rather than copying: they are
 		// stable until this iterator advances again (it.merge.Next in the loop
@@ -220,6 +197,28 @@ func (it *engineIterator) Next() bool {
 	it.err = it.merge.Error()
 	_ = it.Close()
 	return false
+}
+
+// iteratorValue checks the deciding version's TTL in either direction. A
+// common prefix only needs proof of liveness, which the blob pointer supplies
+// without fetching the payload.
+func (s *engineT) iteratorValue(kind ikeyKind, raw []byte, readTime int64, keyOnly bool) (value []byte, expiresAt int64, live bool, err error) {
+	switch kind {
+	case ikeyKindBlobRef:
+		ptr, err := decodeBlobPointer(raw)
+		if err != nil || (ptr.expiresAt != 0 && ptr.expiresAt <= readTime) {
+			return nil, 0, false, err
+		}
+		if !keyOnly {
+			value, err = s.resolveBlob(ptr)
+		}
+		return value, ptr.expiresAt, err == nil, err
+	case ikeyKindSetTTL:
+		value, expiresAt, err = decodeExpiringValue(raw)
+		return value, expiresAt, err == nil && expiresAt > readTime, err
+	default:
+		return raw, 0, true, nil
+	}
 }
 
 // Key returns the current user key. The slice is valid only until the next call

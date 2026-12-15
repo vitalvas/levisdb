@@ -233,12 +233,14 @@ func TestTableMetaMayContainAndOverlaps(t *testing.T) {
 	unknown := &tableMeta{}
 	assert.True(t, unknown.mayContain([]byte("anything")))
 
-	// overlapsRange: [d,m] vs various [start,end].
+	// overlapsRange: [d,m] vs various [start,end).
 	assert.True(t, tbl.overlapsRange([]byte("a"), []byte("e")))  // clips left
 	assert.True(t, tbl.overlapsRange([]byte("k"), []byte("z")))  // clips right
 	assert.True(t, tbl.overlapsRange(nil, nil))                  // unbounded
 	assert.False(t, tbl.overlapsRange([]byte("n"), []byte("z"))) // entirely right
-	assert.False(t, tbl.overlapsRange([]byte("a"), []byte("c"))) // entirely left (end exclusive-ish upper)
+	assert.False(t, tbl.overlapsRange([]byte("a"), []byte("c"))) // entirely left
+	assert.False(t, tbl.overlapsRange(nil, []byte("d")))         // exclusive end
+	assert.True(t, tbl.overlapsRange([]byte("m"), nil))          // inclusive start
 	assert.True(t, unknown.overlapsRange([]byte("x"), []byte("y")))
 }
 

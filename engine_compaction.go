@@ -872,10 +872,8 @@ func (s *engineT) writeMerged(mw mergeWrite) ([]*tableMeta, mergeStats, error) {
 			sink.dropped++
 			continue
 		}
-		// lastValue must own its bytes: value aliases the merge iterator's reusable
-		// curVal buffer, which the next Next() overwrites in place, so a borrowed
-		// slice would make the same-seq conflict check above compare a buffer with
-		// itself and silently miss a genuine value conflict. Copy like lastUser.
+		// The source may reuse its block buffer on Next. Keep an owned copy
+		// so the same-seq conflict check always compares distinct entries.
 		lastSeq, lastKind = seq, kind
 		lastValue = append(lastValue[:0], value...)
 		// A carried range tombstone newer than this version deletes it. When the key

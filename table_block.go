@@ -293,8 +293,7 @@ func (b *dataBlockBuilder) finish() []byte {
 // dataBlockIter iterates a prefix-compressed data block, reconstructing full
 // keys. Because a key is built from the previous key's prefix, the iterator
 // double-buffers: the key returned by internalKey() stays valid across exactly
-// one following next() call. That one-advance stability is what mergeIter and
-// the compaction consumer rely on (they read the key before advancing again).
+// one following next() call.
 // value aliases the payload and is likewise valid until the next next().
 type dataBlockIter struct {
 	entries  []byte // the entry region (payload without the restart trailer)

@@ -275,6 +275,40 @@ func TestRangeIteratorDelimiterSkipsSubtree(t *testing.T) {
 	}
 	opts := IterOptions{Prefix: []byte("a/"), Delimiter: []byte("/")}
 
+	t.Run("returned key cannot redirect a skip", func(t *testing.T) {
+		for _, open := range []func(IterOptions) (Iterator, error){db.NewRangeIterator, db.NewReverseRangeIterator} {
+			it, err := open(opts)
+			require.NoError(t, err)
+			defer it.Close()
+			require.True(t, it.Next())
+			want := "a/c/"
+			if string(it.Key()) == want {
+				want = "a/b/"
+			}
+			copy(it.Key(), want)
+			require.True(t, it.Next())
+			require.Equal(t, want, string(it.Key()))
+			require.False(t, it.Next())
+			require.NoError(t, it.Error())
+		}
+	})
+
+	t.Run("exhaustion is final", func(t *testing.T) {
+		for _, open := range []func(IterOptions) (Iterator, error){db.NewRangeIterator, db.NewReverseRangeIterator} {
+			it, err := open(opts)
+			require.NoError(t, err)
+			defer it.Close()
+			require.True(t, it.Next())
+			require.True(t, it.Next())
+			require.False(t, it.Next())
+			require.Zero(t, db.snaps.live())
+			src := it.(*DBIterator).src
+			require.False(t, it.Next())
+			require.Same(t, src, it.(*DBIterator).src, "must not reopen without a pin")
+			require.False(t, it.IsPrefix())
+		}
+	})
+
 	t.Run("forward reopens past the subtree", func(t *testing.T) {
 		it, err := db.NewRangeIterator(opts)
 		require.NoError(t, err)
@@ -313,6 +347,104 @@ func TestRangeIteratorDelimiterSkipsSubtree(t *testing.T) {
 		assert.False(t, it.Next())
 		assert.ErrorIs(t, it.Error(), errFailingClose)
 	})
+}
+
+func TestRangeIteratorDelimiterDBClose(t *testing.T) {
+	t.Parallel()
+	db := openIterDB(t)
+	for _, key := range []string{"a/1", "b/2"} {
+		require.NoError(t, db.Put(PutOptions{Key: []byte(key), Value: []byte("v")}))
+	}
+	require.NoError(t, db.eng.Flush())
+	opts := IterOptions{Delimiter: []byte("/")}
+	fwd, err := db.NewRangeIterator(opts)
+	require.NoError(t, err)
+	rev, err := db.NewReverseRangeIterator(opts)
+	require.NoError(t, err)
+	require.True(t, fwd.Next())
+	require.True(t, rev.Next())
+	require.NoError(t, db.Close())
+	for _, it := range []Iterator{fwd, rev} {
+		assert.False(t, it.Next())
+		assert.ErrorIs(t, it.Error(), ErrClosed, "a missing table set must not look like EOF")
+		assert.ErrorIs(t, it.Close(), ErrClosed)
+	}
+	assert.Zero(t, db.snaps.live())
+}
+
+func TestRangeIteratorDelimiterBinaryBounds(t *testing.T) {
+	t.Parallel()
+	db := openReverseIterDB(t)
+	for _, key := range []string{"a\xff1", "a\xff2", "b", "c\xff1", "\xff", "\xff\xff"} {
+		require.NoError(t, db.Put(PutOptions{Key: []byte(key), Value: []byte(key)}))
+	}
+	require.NoError(t, db.eng.Flush())
+	require.NoError(t, db.DeleteRange([]byte("c"), []byte("d")))
+	require.NoError(t, db.Put(PutOptions{Key: []byte("b\xff1"), Value: []byte("new")}))
+	snap, err := db.Snapshot()
+	require.NoError(t, err)
+	defer snap.Release()
+	require.NoError(t, db.Delete([]byte("b")))
+
+	for _, tc := range []struct {
+		start, end []byte
+		want       []string
+	}{
+		{nil, nil, []string{"a\xff (prefix)", "b", "b\xff (prefix)", "\xff (prefix)"}},
+		{[]byte("a\xff2"), []byte("b\xff2"), []string{"a\xff (prefix)", "b", "b\xff (prefix)"}},
+		{[]byte("b"), []byte("b\xff"), []string{"b"}},
+		{[]byte("c"), []byte("\xff"), nil},
+	} {
+		opts := IterOptions{Start: bytes.Clone(tc.start), End: bytes.Clone(tc.end), Delimiter: []byte{0xff}}
+		fwd, err := snap.NewRangeIterator(opts)
+		require.NoError(t, err)
+		rev, err := snap.NewReverseRangeIterator(opts)
+		require.NoError(t, err)
+		clear(opts.Start)
+		clear(opts.End)
+		clear(opts.Delimiter)
+		require.Equal(t, tc.want, drainListing(t, fwd))
+		require.Equal(t, reverseOf(tc.want), drainListing(t, rev))
+	}
+}
+
+func TestRangeIteratorDelimiterBlobValues(t *testing.T) {
+	t.Parallel()
+	db := openBlobDB(t)
+	value := bytes.Repeat([]byte("v"), 256)
+	for _, key := range []string{"dir/a", "dir/b", "leaf"} {
+		require.NoError(t, db.Put(PutOptions{Key: []byte(key), Value: value, ExpiresAt: 1 << 40}))
+	}
+	require.NoError(t, db.eng.Flush())
+	for _, open := range []func(IterOptions) (Iterator, error){db.NewRangeIterator, db.NewReverseRangeIterator} {
+		it, err := open(IterOptions{Prefix: []byte("dir"), Delimiter: []byte("/")})
+		require.NoError(t, err)
+		require.Equal(t, []string{"dir/ (prefix)"}, drainListing(t, it))
+		assert.Empty(t, db.eng.blobHandles, "a common prefix needs only the pointer's TTL")
+	}
+	it, err := db.NewRangeIterator(IterOptions{Delimiter: []byte("/")})
+	require.NoError(t, err)
+	defer it.Close()
+	require.True(t, it.Next())
+	require.True(t, it.IsPrefix())
+	require.True(t, it.Next())
+	assert.False(t, it.IsPrefix())
+	assert.Equal(t, "leaf", string(it.Key()))
+	assert.Equal(t, value, it.Value())
+	assert.Equal(t, int64(1<<40), it.ExpiresAt())
+}
+
+func TestReverseListingStopsOnValueError(t *testing.T) {
+	t.Parallel()
+	db := openIterDB(t)
+	require.NoError(t, db.Put(PutOptions{Key: []byte("a/1"), Value: []byte("ok")}))
+	require.NoError(t, db.Put(PutOptions{Key: []byte("b/1"), Value: []byte("ok")}))
+	db.eng.mem.add(db.LatestSeq(), ikeyKindSetTTL, []byte("c/1"), []byte("bad"))
+	it, err := db.NewReverseRangeIterator(IterOptions{Delimiter: []byte("/")})
+	require.NoError(t, err)
+	defer it.Close()
+	require.False(t, it.Next(), "must not emit another prefix after corrupt TTL metadata")
+	require.ErrorContains(t, it.Error(), "truncated expiration metadata")
 }
 
 var errFailingClose = errors.New("close failed")
