@@ -204,34 +204,35 @@ func (s *Snapshot) GetMany(keys [][]byte) (map[string]GetManyResult, error) {
 
 // NewIterator returns an iterator over the whole keyspace as of the snapshot.
 func (s *Snapshot) NewIterator() (Iterator, error) {
-	return s.NewRangeIterator(nil, nil)
+	return s.NewRangeIterator(IterOptions{})
 }
 
-// NewRangeIterator returns an iterator over [start, end) as of the snapshot.
-func (s *Snapshot) NewRangeIterator(start, end []byte) (Iterator, error) {
+// NewRangeIterator returns an iterator over the entries opts selects as of the
+// snapshot.
+func (s *Snapshot) NewRangeIterator(opts IterOptions) (Iterator, error) {
 	s.db.mu.RLock()
 	defer s.db.mu.RUnlock()
 	if s.db.closed {
 		return nil, ErrClosed
 	}
 	s.db.snaps.acquire(s.seq)
-	return s.db.newRangeIterator(s.seq, start, end)
+	return s.db.newIterator(s.seq, opts, false), nil
 }
 
 // NewReverseIterator returns a descending iterator over the whole keyspace as of
 // the snapshot.
 func (s *Snapshot) NewReverseIterator() (Iterator, error) {
-	return s.NewReverseRangeIterator(nil, nil)
+	return s.NewReverseRangeIterator(IterOptions{})
 }
 
-// NewReverseRangeIterator returns a descending iterator over [start, end) as of
-// the snapshot.
-func (s *Snapshot) NewReverseRangeIterator(start, end []byte) (Iterator, error) {
+// NewReverseRangeIterator returns a descending iterator over the entries opts
+// selects as of the snapshot.
+func (s *Snapshot) NewReverseRangeIterator(opts IterOptions) (Iterator, error) {
 	s.db.mu.RLock()
 	defer s.db.mu.RUnlock()
 	if s.db.closed {
 		return nil, ErrClosed
 	}
 	s.db.snaps.acquire(s.seq)
-	return s.db.newReverseRangeIterator(s.seq, start, end)
+	return s.db.newIterator(s.seq, opts, true), nil
 }

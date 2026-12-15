@@ -82,6 +82,7 @@ not supported.
 - lenient WAL recovery that salvages the intact prefix past a bit-rotted record
 - durable manifest transactions for flush and compaction
 - snapshot reads and ordered range iterators
+- prefix scans and S3-style listing that rolls subtrees up into common prefixes without reading them
 - size-tiered compaction with count and byte-density triggers and per-depth output targets
 - overlap-scoped compaction that merges only key-overlapping tables, bounding read amplification
 - tombstone-density compaction that drains delete-heavy tiers early
@@ -227,11 +228,11 @@ if err := db.Write(&b); err != nil {
 }
 ```
 
-Ordered scan. A range iterator walks `[start, end)`; a `nil` end scans to the
+Ordered scan. A range iterator walks `[Start, End)`; a `nil` `End` scans to the
 last key. Always `Close` it.
 
 ```go
-it, err := db.NewRangeIterator([]byte("k010"), []byte("k020"))
+it, err := db.NewRangeIterator(levisdb.IterOptions{Start: []byte("k010"), End: []byte("k020")})
 if err != nil {
 	log.Fatal(err)
 }
@@ -302,9 +303,9 @@ Package-level:
 | `Has(key []byte) (bool, error)` | Existence check without copying the value. |
 | `Write(*Batch) error` | Commit a batch atomically. |
 | `NewIterator() (Iterator, error)` | Ordered scan over all keys. |
-| `NewRangeIterator(start, end []byte) (Iterator, error)` | Ordered scan over `[start, end)`; `nil` end is unbounded. |
+| `NewRangeIterator(IterOptions) (Iterator, error)` | Ordered scan over `[Start, End)`, narrowed to `Prefix`, with optional `Delimiter` roll-up. See [Prefix listing](#prefix-listing). |
 | `NewReverseIterator() (Iterator, error)` | Descending (newest-key-first) scan over all keys. See [Reverse iteration](#reverse-iteration). |
-| `NewReverseRangeIterator(start, end []byte) (Iterator, error)` | Descending scan over `[start, end)`; same keys as the forward range, reversed. |
+| `NewReverseRangeIterator(IterOptions) (Iterator, error)` | Descending scan; the same entries as the forward range, reversed. |
 | `Snapshot() (*Snapshot, error)` | Pin a consistent read view. |
 | `CompactRange(start, end []byte) error` | Force compaction over a key range. |
 | `LatestSeq() uint64` | Highest committed sequence; the replication resume point. |
@@ -333,10 +334,14 @@ bootstrap; returns the resume seq), `WriteToDir(dir, SstWriterOptions,
 maxFileBytes int64) ([]string, uint64, error)` (same, rolled into bounded files
 for a large database), `Seq() uint64`, `Release()`.
 
+`IterOptions`: `Start` (inclusive), `End` (exclusive), `Prefix`, `Delimiter`,
+all `[]byte`. The zero value selects every key; a `nil` bound is unbounded.
+
 `Iterator` (interface): `Next() bool`, `Key() []byte`, `Value() []byte`,
-`ExpiresAt() int64`, `Error() error`, `Close() error`. Key and value slices are
-valid only until the next `Next`; copy to retain. `ExpiresAt` is the current
-entry's absolute deadline (Unix seconds), or 0 when it has no TTL.
+`ExpiresAt() int64`, `IsPrefix() bool`, `Error() error`, `Close() error`. Key
+and value slices are valid only until the next `Next`; copy to retain.
+`ExpiresAt` is the current entry's absolute deadline (Unix seconds), or 0 when
+it has no TTL. `IsPrefix` reports a common prefix rolled up by `Delimiter`.
 
 Codec constants `CodecNone`, `CodecS2`, `CodecZstd`, and `CodecFlate` name the
 built-in compression codecs in `Options`. `EntryKind` constants `EntryPut`,
@@ -361,12 +366,11 @@ these methods walk that order backward rather than storing a second copy.
 Use a reverse iterator to read the latest entries of a prefix without scanning
 the whole prefix. A key like `run/0000000042` is a `run/` prefix followed by a
 zero-padded uint32 job id. The padding makes the keys sort lexically in numeric
-order, so the newest job sorts last. Open a reverse range over the prefix and
+order, so the newest job sorts last. Open a reverse iterator over the prefix and
 read the first N entries to get the newest jobs:
 
 ```go
-// '9'+1 == ':', so "run/:" is the exclusive bound just past the padded digits.
-it, err := db.NewReverseRangeIterator([]byte("run/"), []byte("run/:"))
+it, err := db.NewReverseRangeIterator(levisdb.IterOptions{Prefix: []byte("run/")})
 if err != nil {
 	log.Fatal(err)
 }
@@ -382,6 +386,47 @@ if err := it.Error(); err != nil {
 A forward scan would read every job under the prefix to reach the newest ones; a
 reverse scan reads only the N it returns. A reverse iterator applies the same
 snapshot, TTL, range-tombstone, and value-separation rules as a forward one.
+
+## Prefix listing
+
+`IterOptions.Prefix` limits a scan to the keys that start with it. `Start` and
+`End` still apply, so the scan covers the keys with the prefix inside
+`[Start, End)`. Bounds that don't overlap the prefix give an empty iterator, not
+an error.
+
+`IterOptions.Delimiter` lists a key space like a directory tree, the way S3
+`ListObjects` does. The iterator searches each key for the delimiter after
+`Prefix`. A key without one is returned as itself. A key with one is rolled up
+into a common prefix: the key through the first delimiter after `Prefix`.
+Each common prefix is returned once, with `IsPrefix()` true, a `nil` value, and
+`ExpiresAt` 0, and the rest of its subtree is skipped without being read. A key
+that ends at the delimiter, like `a/b/`, rolls up into the common prefix `a/b/`.
+
+With keys `a/x`, `a/b/1`, `a/b/2`, and `a/c/9`:
+
+```go
+it, err := db.NewRangeIterator(levisdb.IterOptions{Prefix: []byte("a/"), Delimiter: []byte("/")})
+if err != nil {
+	log.Fatal(err)
+}
+defer it.Close()
+for it.Next() {
+	if it.IsPrefix() {
+		fmt.Printf("dir  %s\n", it.Key()) // a/b/, then a/c/
+		continue
+	}
+	fmt.Printf("file %s\n", it.Key()) // a/x
+}
+if err := it.Error(); err != nil {
+	log.Fatal(err)
+}
+```
+
+A reverse iterator returns the same entries in descending order. To skip a
+subtree, the iterator reopens its scan just past the common prefix, at the same
+sequence and TTL view, so writes made after the iterator opened stay invisible.
+Each skip costs about one seek per table, however many keys the subtree holds. Only a common prefix whose subtree holds a live key is returned: a
+subtree emptied by deletes, range deletes, or expiry doesn't appear.
 
 ## Size limits
 

@@ -802,7 +802,7 @@ func TestIteratorsAfterCloseFail(t *testing.T) {
 
 	_, err := db.NewIterator()
 	assert.ErrorIs(t, err, ErrClosed)
-	_, err = db.NewRangeIterator([]byte("a"), []byte("z"))
+	_, err = db.NewRangeIterator(IterOptions{Start: []byte("a"), End: []byte("z")})
 	assert.ErrorIs(t, err, ErrClosed)
 }
 

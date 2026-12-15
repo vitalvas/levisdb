@@ -147,7 +147,7 @@ func countKeys(tb testing.TB, db *levisdb.DB, prefix string) int {
 	tb.Helper()
 	end := []byte(prefix)
 	end[len(end)-1]++
-	it, err := db.NewRangeIterator([]byte(prefix), end)
+	it, err := db.NewRangeIterator(levisdb.IterOptions{Start: []byte(prefix), End: end})
 	require.NoError(tb, err)
 	defer it.Close()
 	n := 0

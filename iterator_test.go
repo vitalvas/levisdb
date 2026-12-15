@@ -2,9 +2,12 @@ package levisdb
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -119,16 +122,294 @@ func TestDBRangeIteratorBoundsDistinguishNilAndEmpty(t *testing.T) {
 	// A non-nil empty end bound is an exclusive upper bound of "" and matches
 	// nothing (no key sorts before the empty string). It must not be treated as
 	// an unbounded (nil) end.
-	it, err := db.NewRangeIterator(nil, []byte{})
+	it, err := db.NewRangeIterator(IterOptions{End: []byte{}})
 	require.NoError(t, err)
 	keys, _ := drainDBIter(t, it)
 	assert.Empty(t, keys, "empty end bound yields an empty range, not the whole keyspace")
 
 	// A nil end bound remains unbounded.
-	it, err = db.NewRangeIterator(nil, nil)
+	it, err = db.NewRangeIterator(IterOptions{})
 	require.NoError(t, err)
 	keys, _ = drainDBIter(t, it)
 	assert.Equal(t, []string{"a", "b", "c"}, keys, "nil end bound is unbounded")
+}
+
+func TestRangeIteratorPrefix(t *testing.T) {
+	t.Parallel()
+	db := openIterDB(t)
+	for _, k := range []string{"a", "ab", "ab/1", "ab/2", "abc", "b", "\xff", "\xff\xff"} {
+		require.NoError(t, db.Put(PutOptions{Key: []byte(k), Value: []byte(k)}))
+	}
+	snap, err := db.Snapshot()
+	require.NoError(t, err)
+	t.Cleanup(snap.Release)
+
+	opens := []struct {
+		name    string
+		open    func(IterOptions) (Iterator, error)
+		reverse bool
+	}{
+		{name: "db forward", open: db.NewRangeIterator},
+		{name: "db reverse", open: db.NewReverseRangeIterator, reverse: true},
+		{name: "snapshot forward", open: snap.NewRangeIterator},
+		{name: "snapshot reverse", open: snap.NewReverseRangeIterator, reverse: true},
+	}
+	for _, tc := range []struct {
+		name string
+		opts IterOptions
+		want []string
+	}{
+		{name: "prefix", opts: IterOptions{Prefix: []byte("ab")}, want: []string{"ab", "ab/1", "ab/2", "abc"}},
+		{name: "start narrows prefix", opts: IterOptions{Start: []byte("ab/2"), Prefix: []byte("ab")}, want: []string{"ab/2", "abc"}},
+		{name: "end narrows prefix", opts: IterOptions{End: []byte("ab/2"), Prefix: []byte("ab")}, want: []string{"ab", "ab/1"}},
+		{name: "prefix narrows wide bounds", opts: IterOptions{Start: []byte("a"), End: []byte("z"), Prefix: []byte("ab/")}, want: []string{"ab/1", "ab/2"}},
+		{name: "start past prefix", opts: IterOptions{Start: []byte("b"), Prefix: []byte("ab")}},
+		{name: "end before prefix", opts: IterOptions{End: []byte("a"), Prefix: []byte("ab")}},
+		{name: "all 0xff prefix is unbounded above", opts: IterOptions{Prefix: []byte("\xff")}, want: []string{"\xff", "\xff\xff"}},
+		{name: "empty prefix is off", opts: IterOptions{Prefix: []byte{}}, want: []string{"a", "ab", "ab/1", "ab/2", "abc", "b", "\xff", "\xff\xff"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, o := range opens {
+				it, err := o.open(tc.opts)
+				require.NoError(t, err, o.name)
+				keys, _ := drainDBIter(t, it)
+				want := slices.Clone(tc.want)
+				if o.reverse {
+					slices.Reverse(want)
+				}
+				assert.Equal(t, want, keys, o.name)
+			}
+		})
+	}
+}
+
+// drainListing drains it, writing a common prefix as "<key> (prefix)", and
+// checks that a common prefix carries no value and no deadline.
+func drainListing(t *testing.T, it Iterator) []string {
+	t.Helper()
+	var got []string
+	for it.Next() {
+		if it.IsPrefix() {
+			assert.Nil(t, it.Value(), "prefix %q", it.Key())
+			assert.Zero(t, it.ExpiresAt(), "prefix %q", it.Key())
+			got = append(got, fmt.Sprintf("%s (prefix)", it.Key()))
+			continue
+		}
+		got = append(got, string(it.Key()))
+	}
+	require.NoError(t, it.Error())
+	require.NoError(t, it.Close())
+	return got
+}
+
+func TestRangeIteratorDelimiter(t *testing.T) {
+	t.Parallel()
+	db := openIterDB(t)
+	for _, k := range []string{"a/", "a/x", "a/b/", "a/b/1", "a/b/2", "a/c/9", "b", "c/2/3", "x::w", "x::y::z", "x::y::q"} {
+		require.NoError(t, db.Put(PutOptions{Key: []byte(k), Value: []byte("v")}))
+	}
+	snap, err := db.Snapshot()
+	require.NoError(t, err)
+	t.Cleanup(snap.Release)
+
+	opens := []struct {
+		name    string
+		open    func(IterOptions) (Iterator, error)
+		reverse bool
+	}{
+		{name: "db forward", open: db.NewRangeIterator},
+		{name: "db reverse", open: db.NewReverseRangeIterator, reverse: true},
+		{name: "snapshot forward", open: snap.NewRangeIterator},
+		{name: "snapshot reverse", open: snap.NewReverseRangeIterator, reverse: true},
+	}
+	for _, tc := range []struct {
+		name string
+		opts IterOptions
+		want []string
+	}{
+		{
+			name: "prefix and delimiter",
+			opts: IterOptions{Prefix: []byte("a/"), Delimiter: []byte("/")},
+			want: []string{"a/", "a/b/ (prefix)", "a/c/ (prefix)", "a/x"},
+		},
+		{
+			name: "multi-byte delimiter",
+			opts: IterOptions{Prefix: []byte("x::"), Delimiter: []byte("::")},
+			want: []string{"x::w", "x::y:: (prefix)"},
+		},
+		{
+			name: "delimiter without prefix",
+			opts: IterOptions{End: []byte("x"), Delimiter: []byte("/")},
+			want: []string{"a/ (prefix)", "b", "c/ (prefix)"},
+		},
+		{
+			name: "start inside a subtree",
+			opts: IterOptions{Start: []byte("a/b/2"), Prefix: []byte("a/"), Delimiter: []byte("/")},
+			want: []string{"a/b/ (prefix)", "a/c/ (prefix)", "a/x"},
+		},
+		{
+			name: "empty delimiter is off",
+			opts: IterOptions{Prefix: []byte("a/c"), Delimiter: []byte{}},
+			want: []string{"a/c/9"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, o := range opens {
+				it, err := o.open(tc.opts)
+				require.NoError(t, err, o.name)
+				want := slices.Clone(tc.want)
+				if o.reverse {
+					slices.Reverse(want)
+				}
+				assert.Equal(t, want, drainListing(t, it), o.name)
+			}
+		})
+	}
+}
+
+func TestRangeIteratorDelimiterSkipsSubtree(t *testing.T) {
+	t.Parallel()
+	db := openIterDB(t)
+	for _, k := range []string{"a/b/1", "a/b/2", "a/c/1"} {
+		require.NoError(t, db.Put(PutOptions{Key: []byte(k), Value: []byte("v")}))
+	}
+	opts := IterOptions{Prefix: []byte("a/"), Delimiter: []byte("/")}
+
+	t.Run("forward reopens past the subtree", func(t *testing.T) {
+		it, err := db.NewRangeIterator(opts)
+		require.NoError(t, err)
+		defer it.Close()
+		require.True(t, it.Next())
+		require.Equal(t, "a/b/", string(it.Key()))
+		require.True(t, it.Next())
+		assert.Equal(t, []byte("a/b0"), it.(*DBIterator).src.(*engineIterator).start)
+	})
+
+	t.Run("reverse reopens below the subtree", func(t *testing.T) {
+		it, err := db.NewReverseRangeIterator(opts)
+		require.NoError(t, err)
+		defer it.Close()
+		require.True(t, it.Next())
+		require.Equal(t, "a/c/", string(it.Key()))
+		require.True(t, it.Next())
+		assert.Equal(t, []byte("a/c/"), it.(*DBIterator).src.(*reverseEngineIterator).end)
+	})
+
+	t.Run("close with a pending skip", func(t *testing.T) {
+		it, err := db.NewRangeIterator(opts)
+		require.NoError(t, err)
+		require.True(t, it.Next())
+		require.NoError(t, it.Close())
+		assert.False(t, it.Next())
+	})
+
+	t.Run("a failed close of the skipped iterator ends the scan", func(t *testing.T) {
+		it, err := db.NewRangeIterator(opts)
+		require.NoError(t, err)
+		require.True(t, it.Next())
+		dit := it.(*DBIterator)
+		require.NoError(t, dit.src.Close())
+		dit.src = failingCloseIter{}
+		assert.False(t, it.Next())
+		assert.ErrorIs(t, it.Error(), errFailingClose)
+	})
+}
+
+var errFailingClose = errors.New("close failed")
+
+type failingCloseIter struct{}
+
+func (failingCloseIter) Next() bool            { return false }
+func (failingCloseIter) Key() []byte           { return nil }
+func (failingCloseIter) Value() []byte         { return nil }
+func (failingCloseIter) valueExpiresAt() int64 { return 0 }
+func (failingCloseIter) Error() error          { return nil }
+func (failingCloseIter) Close() error          { return errFailingClose }
+
+func TestRangeIteratorDelimiterHidesEmptySubtrees(t *testing.T) {
+	t.Parallel()
+	db := openIterDB(t)
+	expiry := time.Now().Truncate(time.Second).Add(2 * time.Second)
+	for _, k := range []string{"a/b/1", "a/c/1", "a/c/2", "a/d/1", "a/e/1"} {
+		po := PutOptions{Key: []byte(k), Value: []byte("v")}
+		if k == "a/d/1" {
+			po.ExpiresAt = expiry.Unix()
+		}
+		require.NoError(t, db.Put(po))
+	}
+	require.NoError(t, db.Delete([]byte("a/b/1")))
+	require.NoError(t, db.DeleteRange([]byte("a/c/"), []byte("a/c0")))
+	time.Sleep(time.Until(expiry) + 20*time.Millisecond)
+
+	opts := IterOptions{Prefix: []byte("a/"), Delimiter: []byte("/")}
+	it, err := db.NewRangeIterator(opts)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a/e/ (prefix)"}, drainListing(t, it))
+	it, err = db.NewReverseRangeIterator(opts)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a/e/ (prefix)"}, drainListing(t, it))
+}
+
+func TestRangeIteratorDelimiterSnapshotAcrossSkips(t *testing.T) {
+	t.Parallel()
+	db := openIterDB(t)
+	for _, k := range []string{"a/b/1", "a/c/1"} {
+		require.NoError(t, db.Put(PutOptions{Key: []byte(k), Value: []byte("v")}))
+	}
+	opts := IterOptions{Prefix: []byte("a/"), Delimiter: []byte("/")}
+	fwd, err := db.NewRangeIterator(opts)
+	require.NoError(t, err)
+	rev, err := db.NewReverseRangeIterator(opts)
+	require.NoError(t, err)
+	require.True(t, fwd.Next())
+	require.True(t, rev.Next())
+
+	// Written after both iterators opened, in subtrees each still has to reach,
+	// then rewritten through a flush and a full compaction.
+	for _, k := range []string{"a/a/1", "a/d/1"} {
+		require.NoError(t, db.Put(PutOptions{Key: []byte(k), Value: []byte("v")}))
+	}
+	require.NoError(t, db.CompactRange(nil, nil))
+
+	assert.Equal(t, []string{"a/c/ (prefix)"}, drainListing(t, fwd))
+	assert.Equal(t, []string{"a/b/ (prefix)"}, drainListing(t, rev))
+}
+
+func BenchmarkRangeIteratorDelimiter(b *testing.B) {
+	o := DefaultOptions(b.TempDir())
+	o.NoSync = true
+	db, err := Open(o)
+	require.NoError(b, err)
+	b.Cleanup(func() { db.Close() })
+	for d := range 100 {
+		for k := range 100 {
+			require.NoError(b, db.Put(PutOptions{Key: []byte(fmt.Sprintf("dir%03d/%03d", d, k)), Value: []byte("v")}))
+		}
+	}
+	opts := IterOptions{Delimiter: []byte("/")}
+	b.ReportAllocs()
+	for b.Loop() {
+		it, err := db.NewRangeIterator(opts)
+		require.NoError(b, err)
+		n := 0
+		for it.Next() {
+			n++
+		}
+		require.NoError(b, it.Close())
+		require.Equal(b, 100, n)
+	}
+}
+
+func FuzzIterOptionsBounds(f *testing.F) {
+	f.Add([]byte("ab"), []byte("ab/1"))
+	f.Add([]byte("a\xff"), []byte("b"))
+	f.Add([]byte("\xff\xff"), []byte("\xff\xff\x00"))
+	f.Add([]byte{}, []byte("x"))
+	f.Fuzz(func(t *testing.T, prefix, key []byte) {
+		lo, hi := IterOptions{Prefix: prefix}.bounds()
+		in := bytes.Compare(key, lo) >= 0 && (hi == nil || bytes.Compare(key, hi) < 0)
+		assert.Equal(t, bytes.HasPrefix(key, prefix), in, "prefix %q key %q", prefix, key)
+	})
 }
 
 // openReverseIterDB opens a DB whose data stays in the memtable (large memtable,
@@ -166,7 +447,7 @@ func TestDBReverseIterator(t *testing.T) {
 	})
 
 	t.Run("latest N via reverse range", func(t *testing.T) {
-		it, err := db.NewReverseRangeIterator(nil, nil)
+		it, err := db.NewReverseRangeIterator(IterOptions{})
 		require.NoError(t, err)
 		defer it.Close()
 		var latest []string
@@ -178,7 +459,7 @@ func TestDBReverseIterator(t *testing.T) {
 	})
 
 	t.Run("reverse range is half-open descending", func(t *testing.T) {
-		it, err := db.NewReverseRangeIterator([]byte("key010"), []byte("key013"))
+		it, err := db.NewReverseRangeIterator(IterOptions{Start: []byte("key010"), End: []byte("key013")})
 		require.NoError(t, err)
 		keys, _ := drainDBIter(t, it)
 		assert.Equal(t, []string{"key012", "key011", "key010"}, keys)
@@ -195,7 +476,7 @@ func TestDBReverseIteratorLatestOfPrefix(t *testing.T) {
 		require.NoError(t, db.Put(PutOptions{Key: []byte(fmt.Sprintf("run/%010d", i)), Value: []byte(fmt.Sprintf("job%d", i))}))
 	}
 
-	it, err := db.NewReverseRangeIterator([]byte("run/"), []byte("run/:"))
+	it, err := db.NewReverseRangeIterator(IterOptions{Start: []byte("run/"), End: []byte("run/:")})
 	require.NoError(t, err)
 	defer it.Close()
 	var keys, vals []string

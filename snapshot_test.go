@@ -90,7 +90,7 @@ func TestRangeIterator(t *testing.T) {
 		require.NoError(t, db.Put(PutOptions{Key: []byte(fmt.Sprintf("k%03d", i)), Value: []byte("v")}))
 	}
 
-	it, err := db.NewRangeIterator([]byte("k010"), []byte("k020"))
+	it, err := db.NewRangeIterator(IterOptions{Start: []byte("k010"), End: []byte("k020")})
 	require.NoError(t, err)
 	defer it.Close()
 
@@ -109,7 +109,7 @@ func TestRangeIteratorUnboundedEnd(t *testing.T) {
 	for _, k := range []string{"a", "b", "c", "d"} {
 		require.NoError(t, db.Put(PutOptions{Key: []byte(k), Value: []byte("v")}))
 	}
-	it, err := db.NewRangeIterator([]byte("c"), nil)
+	it, err := db.NewRangeIterator(IterOptions{Start: []byte("c")})
 	require.NoError(t, err)
 	defer it.Close()
 
@@ -245,7 +245,7 @@ func TestSnapshotRangeIterator(t *testing.T) {
 	// Writes after the snapshot are invisible to its iterator.
 	require.NoError(t, db.Put(PutOptions{Key: []byte("f"), Value: []byte("v")}))
 
-	it, err := snap.NewRangeIterator([]byte("b"), []byte("e"))
+	it, err := snap.NewRangeIterator(IterOptions{Start: []byte("b"), End: []byte("e")})
 	require.NoError(t, err)
 	defer it.Close()
 

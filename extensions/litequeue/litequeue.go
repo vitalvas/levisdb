@@ -949,7 +949,7 @@ func (q *Queue) thaw(st *nsState) error {
 	now := time.Now().UnixMilli()
 	end := q.visPrefix(ns)
 	end[len(end)-1]++
-	it, err := q.db.NewRangeIterator(q.visKey(ns, now, 0), end)
+	it, err := q.db.NewRangeIterator(levisdb.IterOptions{Start: q.visKey(ns, now, 0), End: end})
 	if err != nil {
 		return fmt.Errorf("litequeue: thaw: %w", err)
 	}
@@ -1245,7 +1245,7 @@ func (q *Queue) Namespaces() (namespaces []string, err error) {
 	start := q.key("n", "")
 	end := bytes.Clone(start)
 	end[len(end)-1]++
-	it, err := q.db.NewRangeIterator(start, end)
+	it, err := q.db.NewRangeIterator(levisdb.IterOptions{Start: start, End: end})
 	if err != nil {
 		return nil, fmt.Errorf("litequeue: namespaces: %w", err)
 	}
@@ -1358,7 +1358,8 @@ func (q *Queue) promotion(b *levisdb.Batch, d *delivery) (promoted bool, err err
 	if d.groupKey == nil {
 		return false, nil
 	}
-	it, err := q.db.NewRangeIterator(groupRange(d.groupKey))
+	start, end := groupRange(d.groupKey)
+	it, err := q.db.NewRangeIterator(levisdb.IterOptions{Start: start, End: end})
 	if err != nil {
 		return false, fmt.Errorf("litequeue: scan: %w", err)
 	}
@@ -1429,7 +1430,7 @@ func (q *Queue) promotion(b *levisdb.Batch, d *delivery) (promoted bool, err err
 // so a long run of them is read in full; count reads too if that shows up.
 func (q *Queue) wakeFollowerBy(b *levisdb.Batch, ns string, gk []byte, atMs int64) (err error) {
 	_, end := groupRange(gk)
-	it, err := q.db.NewRangeIterator(append(bytes.Clone(gk), 0), end)
+	it, err := q.db.NewRangeIterator(levisdb.IterOptions{Start: append(bytes.Clone(gk), 0), End: end})
 	if err != nil {
 		return fmt.Errorf("litequeue: scan: %w", err)
 	}
@@ -1553,7 +1554,8 @@ func (q *Queue) carryOn(ns string, rk, gk []byte) error {
 // whether a message became visible. Group entries whose message is gone are
 // deleted in b.
 func (q *Queue) restart(b *levisdb.Batch, ns string, gk []byte) (promoted bool, err error) {
-	it, err := q.db.NewRangeIterator(groupRange(gk))
+	start, end := groupRange(gk)
+	it, err := q.db.NewRangeIterator(levisdb.IterOptions{Start: start, End: end})
 	if err != nil {
 		return false, fmt.Errorf("litequeue: scan: %w", err)
 	}
@@ -1781,7 +1783,7 @@ func (q *Queue) head(ns string) (vk []byte, count uint64, err error) {
 
 // first returns copies of the first live entry in [start, end), or nil keys.
 func (q *Queue) first(start, end []byte) (key, value []byte, err error) {
-	it, err := q.db.NewRangeIterator(start, end)
+	it, err := q.db.NewRangeIterator(levisdb.IterOptions{Start: start, End: end})
 	if err != nil {
 		return nil, nil, fmt.Errorf("litequeue: scan: %w", err)
 	}
