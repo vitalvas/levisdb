@@ -222,6 +222,9 @@ func (c *Collection[T]) parseArgs(p *plan, args map[string]any) error {
 
 // cond parses one condition with operator o on f.
 func (f *field) cond(o op, operand any) (cond, error) {
+	if f.kind == kindNone {
+		return cond{}, fmt.Errorf("%w: field %q cannot be queried", ErrInvalidQuery, f.name)
+	}
 	if o != opIn {
 		val, err := f.encode(operand)
 		return cond{
@@ -253,8 +256,19 @@ func (f *field) cond(o op, operand any) (cond, error) {
 // encode converts a query operand to the encoding of f's values.
 func (f *field) encode(operand any) ([]byte, error) {
 	v, ok := queryValue(f.kind, operand)
+	if ok {
+		switch f.kind {
+		case kindInt:
+			ok = !f.typ.OverflowInt(v.Int())
+		case kindUint:
+			ok = !f.typ.OverflowUint(v.Uint())
+		case kindFloat:
+			ok = !f.typ.OverflowFloat(v.Float())
+			v = v.Convert(f.typ)
+		}
+	}
 	if !ok {
-		return nil, fmt.Errorf("%w: value %v (%T) does not match field %q", ErrInvalidQuery, operand, operand, f.name)
+		return nil, fmt.Errorf("%w: operand of type %T does not match field %q", ErrInvalidQuery, operand, f.name)
 	}
 	val, ok := appendValue(nil, f.kind, v)
 	if !ok {
@@ -439,7 +453,7 @@ func (c *Collection[T]) scanRange(snap *levisdb.Snapshot, p *plan, r levisdb.Ite
 		switch {
 		case p.driver == nil:
 			id = string(it.Key()[len(c.docPrefix):])
-			doc, err = decode[T](id, it.Value())
+			doc, err = c.decode(id, it.Value())
 		case p.driver.unique():
 			id = string(it.Value()) // a claim holds the owning ID
 			doc, ok, err = c.load(snap, id)

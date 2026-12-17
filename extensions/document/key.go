@@ -71,13 +71,17 @@ func fieldKind(t reflect.Type) (kind, shape) {
 // appendString appends s with each NUL escaped as NUL 0xff and a NUL 0x01
 // terminator, so the encoding sorts as s does and no encoding prefixes another.
 func appendString(dst []byte, s string) []byte {
+	return append(appendStringPrefix(dst, s), 0, 1)
+}
+
+func appendStringPrefix(dst []byte, s string) []byte {
 	for i := range len(s) {
 		dst = append(dst, s[i])
 		if s[i] == 0 {
 			dst = append(dst, 0xff)
 		}
 	}
-	return append(dst, 0, 1)
+	return dst
 }
 
 // appendValue appends the order-preserving encoding of v, whose type has kind k.

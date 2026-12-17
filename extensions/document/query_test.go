@@ -123,6 +123,8 @@ func TestFindEquality(t *testing.T) {
 			{q: Query{Args: map[string]any{"cat": 1}}, want: ErrInvalidQuery},
 			{q: Query{Args: map[string]any{"cat": nil}}, want: ErrInvalidQuery},
 			{q: Query{Args: map[string]any{"raw": []byte("x"), "cat": "news"}}, want: ErrInvalidQuery},
+			{q: Query{Args: ops{"raw": ops{"$in": []any{}}, "cat": "news"}}, want: ErrInvalidQuery},
+			{q: Query{Args: ops{"u": 256}}, want: ErrInvalidQuery},
 			{q: Query{Args: map[string]any{"cat": "news"}, Limit: -1}, want: ErrInvalidQuery},
 		} {
 			_, err := items.Find(tc.q)
@@ -132,6 +134,31 @@ func TestFindEquality(t *testing.T) {
 }
 
 type ops = map[string]any
+
+func TestNumericOperands(t *testing.T) {
+	t.Parallel()
+	type record struct {
+		ID string             `doc:"id,primary"`
+		N  []int8             `doc:"n,index"`
+		F  map[string]float32 `doc:"f,index"`
+	}
+	c, err := NewCollection[record](openTestDB(t), Options{Namespace: "numbers"})
+	require.NoError(t, err)
+	require.NoError(t, c.Put(&record{ID: "a", N: []int8{127}, F: map[string]float32{"k": 0.1}}))
+	for _, args := range []ops{{"n": ops{"$in": []uint{128}}}, {"n": ops{"$gt": -129}}, {"f.k": 1e100}} {
+		_, err := c.Count(Query{Args: args})
+		assert.ErrorIs(t, err, ErrInvalidQuery)
+	}
+	for _, args := range []ops{
+		{"n": uint16(127)},
+		{"f.k": 0.1},
+		{"f.k": ops{"$lte": 0.1, "$gte": float32(0.1)}},
+	} {
+		n, err := c.Count(Query{Args: args})
+		require.NoError(t, err)
+		assert.Equal(t, 1, n, "%v", args)
+	}
+}
 
 // seed stores five items whose ID order (a..e) differs from their n order
 // (e, b, c, d, a) and price order (a..e). Item at is t0 plus n seconds.
@@ -522,6 +549,17 @@ func TestFindMaps(t *testing.T) {
 	db := openTestDB(t)
 	c, err := NewCollection[profile](db, Options{Namespace: "profiles"})
 	require.NoError(t, err)
+	t.Run("invalid UTF-8 cannot change map index keys", func(t *testing.T) {
+		for _, d := range []profile{
+			{Score: map[string]int{"\xff": 1}},
+			{Attrs: map[string]string{"color": "\xff"}},
+		} {
+			assert.ErrorIs(t, c.Put(&d), ErrInvalidDocument)
+			assert.Empty(t, d.ID)
+		}
+		assert.Empty(t, rawKeys(t, db, c.idxPrefix))
+		assert.Empty(t, rawKeys(t, db, c.docPrefix))
+	})
 	for _, d := range []profile{
 		{
 			ID:    "a",

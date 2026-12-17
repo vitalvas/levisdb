@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 	"uuid"
 
 	"go.vitalvas.com/levisdb"
@@ -47,6 +48,7 @@ type field struct {
 	opt    string // tag option: "", "primary", "index" or "unique"
 	kind   kind
 	shape  shape
+	typ    reflect.Type  // scalar or element type for operand conversion
 	key    reflect.Value // set for a map path: the key of the entry it reads
 	prefix []byte        // index entry or claim prefix, set for indexed fields
 }
@@ -189,13 +191,13 @@ func (c *Collection[T]) specs() []spec {
 }
 
 // specPrefix returns the key prefix of every entry of s: the encoded name, or
-// the raw "name." that starts every path of a map.
+// the escaped "name." that starts every path of a map.
 func (c *Collection[T]) specPrefix(s spec) []byte {
 	switch {
 	case s.Opt == "unique":
 		return appendString(slices.Clip(c.claimPrefix), s.Name)
 	case s.Shape == shapeMap:
-		return slices.Concat(c.idxPrefix, []byte(s.Name), []byte{'.'})
+		return append(appendStringPrefix(slices.Clip(c.idxPrefix), s.Name), '.')
 	}
 	return appendString(slices.Clip(c.idxPrefix), s.Name)
 }
@@ -232,37 +234,29 @@ func (c *Collection[T]) rebuild() error {
 	if len(stale) == 0 && len(added) == 0 {
 		return nil
 	}
-	if err := c.dropSpecs(slices.Concat(stale, added)); err != nil {
-		return err
-	}
-	if err := c.putSpecs(kept); err != nil {
+	if err := c.putSpecs(kept, slices.Concat(stale, added)); err != nil || len(added) == 0 {
 		return err
 	}
 	if err := c.backfill(added); err != nil {
-		return errors.Join(err, c.dropSpecs(added))
+		return errors.Join(err, c.putSpecs(kept, added))
 	}
-	return c.putSpecs(current)
+	return c.putSpecs(current, nil)
 }
 
-// dropSpecs deletes every entry of specs in one batch.
-func (c *Collection[T]) dropSpecs(specs []spec) error {
+// Commit deletions and metadata together so an interrupted rebuild cannot
+// leave a dropped index listed as complete.
+func (c *Collection[T]) putSpecs(specs, drop []spec) error {
 	var b levisdb.Batch
-	for _, s := range specs {
+	for _, s := range drop {
 		p := c.specPrefix(s)
 		b.DeleteRange(p, succ(p))
 	}
-	if err := c.db.Write(&b); err != nil {
-		return fmt.Errorf("document: drop index entries: %w", err)
-	}
-	return nil
-}
-
-func (c *Collection[T]) putSpecs(specs []spec) error {
 	data, err := json.Marshal(specs)
 	if err != nil {
 		return fmt.Errorf("document: encode index set: %w", err)
 	}
-	if err := c.db.Put(levisdb.PutOptions{Key: c.metaKey, Value: data}); err != nil {
+	b.Put(levisdb.PutOptions{Key: c.metaKey, Value: data})
+	if err := c.db.Write(&b); err != nil {
 		return fmt.Errorf("document: write index set: %w", err)
 	}
 	return nil
@@ -272,9 +266,6 @@ func (c *Collection[T]) putSpecs(specs []spec) error {
 // 256 documents, failing with ErrDuplicate when two documents claim one unique
 // value.
 func (c *Collection[T]) backfill(specs []spec) (err error) {
-	if len(specs) == 0 {
-		return nil
-	}
 	build := make(map[string]bool, len(specs))
 	for _, s := range specs {
 		build[s.Name] = true
@@ -296,7 +287,7 @@ func (c *Collection[T]) backfill(specs []spec) (err error) {
 	w := newWriter(c.db)
 	for it.Next() {
 		id := string(it.Key()[len(c.docPrefix):])
-		doc, err := decode[T](id, it.Value())
+		doc, err := c.decode(id, it.Value())
 		if err != nil {
 			return err
 		}
@@ -354,8 +345,10 @@ func parseTags(typ reflect.Type) ([]field, int, error) {
 		switch {
 		case !sf.IsExported():
 			return nil, 0, fmt.Errorf("%w: field %s is unexported", ErrInvalidType, sf.Name)
-		case name == "" || strings.Contains(name, "."):
+		case name == "" || strings.Contains(name, ".") || !utf8.ValidString(name):
 			return nil, 0, fmt.Errorf("%w: field %s has invalid name %q", ErrInvalidType, sf.Name, name)
+		case opt != "" && sf.Tag.Get("json") == "-":
+			return nil, 0, fmt.Errorf("%w: key field %s is excluded from JSON", ErrInvalidType, sf.Name)
 		case seen[name]:
 			return nil, 0, fmt.Errorf("%w: duplicate name %q", ErrInvalidType, name)
 		case opt != "" && opt != "primary" && opt != "index" && opt != "unique":
@@ -375,12 +368,17 @@ func parseTags(typ reflect.Type) ([]field, int, error) {
 			}
 			primary = len(fields)
 		}
+		typ := sf.Type
+		if s != shapeScalar {
+			typ = typ.Elem()
+		}
 		fields = append(fields, field{
 			name:  name,
 			num:   i,
 			opt:   opt,
 			kind:  k,
 			shape: s,
+			typ:   typ,
 		})
 	}
 	if primary < 0 {
@@ -408,26 +406,37 @@ func (c *Collection[T]) load(r reader, id string) (T, bool, error) {
 	if err != nil {
 		return doc, false, fmt.Errorf("document: get %q: %w", id, err)
 	}
-	doc, err = decode[T](id, res.Value)
+	doc, err = c.decode(id, res.Value)
 	return doc, err == nil, err
 }
 
-func decode[T any](id string, data []byte) (T, error) {
+func (c *Collection[T]) decode(id string, data []byte) (T, error) {
 	var doc T
 	if err := json.Unmarshal(data, &doc); err != nil {
 		var zero T
 		return zero, fmt.Errorf("%w: decode %q: %w", ErrInvalidDocument, id, err)
+	}
+	if id == "" || c.idOf(&doc) != id {
+		var zero T
+		return zero, fmt.Errorf("%w: primary key does not match stored key %q", ErrInvalidDocument, id)
 	}
 	return doc, nil
 }
 
 // indexKeys returns the index entries of doc stored under id.
 func (c *Collection[T]) indexKeys(doc *T, id string) ([]entry, error) {
+	// JSON replaces invalid UTF-8, which would change the keys on the next read.
+	if !utf8.ValidString(id) {
+		return nil, fmt.Errorf("%w: invalid UTF-8 in primary key", ErrInvalidDocument)
+	}
 	rv := reflect.ValueOf(doc).Elem()
 	var keys []entry
 	seen := make(map[string]bool)
 	for _, f := range c.indexed(rv) {
 		for v := range f.values(rv) {
+			if (f.key.IsValid() && !utf8.ValidString(f.key.String())) || (f.kind == kindString && !utf8.ValidString(v.String())) {
+				return nil, fmt.Errorf("%w: invalid UTF-8 in field %q", ErrInvalidDocument, f.name)
+			}
 			k, ok := appendValue(slices.Clip(f.prefix), f.kind, v)
 			if !ok {
 				return nil, fmt.Errorf("%w: field %s is NaN", ErrInvalidDocument, f.name)

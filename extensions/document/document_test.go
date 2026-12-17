@@ -91,6 +91,26 @@ func TestNewCollectionTypes(t *testing.T) {
 		}](db, opts)
 		check(t, err)
 	})
+	t.Run("primary excluded from JSON", func(t *testing.T) {
+		_, err := NewCollection[struct {
+			ID string `doc:"id,primary" json:"-"`
+		}](db, opts)
+		check(t, err)
+	})
+	t.Run("index excluded from JSON", func(t *testing.T) {
+		_, err := NewCollection[struct {
+			ID string `doc:"id,primary"`
+			N  int    `doc:"n,index" json:"-"`
+		}](db, opts)
+		check(t, err)
+	})
+	t.Run("invalid UTF-8 in index name", func(t *testing.T) {
+		_, err := NewCollection[struct {
+			ID string `doc:"id,primary"`
+			N  int    `doc:"\xff,index"`
+		}](db, opts)
+		check(t, err)
+	})
 	t.Run("unexported tagged field", func(t *testing.T) {
 		_, err := NewCollection[struct {
 			ID   string `doc:"id,primary"`
@@ -193,6 +213,23 @@ func TestCollectionCRUD(t *testing.T) {
 		assert.NotErrorIs(t, err, ErrNotFound)
 	})
 
+	t.Run("a stored ID cannot redirect a bulk delete", func(t *testing.T) {
+		c := newPosts(t, openTestDB(t))
+		require.NoError(t, c.db.Put(levisdb.PutOptions{Key: c.docKey(""), Value: []byte("{}")}))
+		_, err := c.Get("")
+		assert.ErrorIs(t, err, ErrInvalidDocument)
+		require.NoError(t, c.db.Delete(c.docKey("")))
+		require.NoError(t, c.Put(&post{ID: "b"}))
+		for _, data := range []string{"null", `{"ID":"b"}`} {
+			require.NoError(t, c.db.Put(levisdb.PutOptions{Key: c.docKey("a"), Value: []byte(data)}))
+			n, err := c.DeleteMany(Query{AllowScan: true, Limit: 1})
+			assert.ErrorIs(t, err, ErrInvalidDocument)
+			assert.Zero(t, n)
+			_, err = c.Get("b")
+			require.NoError(t, err)
+		}
+	})
+
 	t.Run("an unencodable document", func(t *testing.T) {
 		c, err := NewCollection[struct {
 			ID string `doc:"id,primary"`
@@ -290,6 +327,13 @@ func TestUnique(t *testing.T) {
 	claims := append(Options{Namespace: "users"}.key('u'), 0)
 	require.NoError(t, users.Put(&user{ID: "a", Email: "a@x", Login: 1, Age: 30}))
 
+	t.Run("JSON must preserve key bytes", func(t *testing.T) {
+		for _, u := range []user{{Email: "\xff"}, {ID: "\xff"}} {
+			assert.ErrorIs(t, users.Put(&u), ErrInvalidDocument)
+		}
+		assert.Len(t, rawKeys(t, db, claims), 2)
+	})
+
 	t.Run("a duplicate fails without writing", func(t *testing.T) {
 		before := rawKeys(t, db, nil)
 		u := user{Email: "a@x", Login: 2, Age: 40}
@@ -353,6 +397,46 @@ type (
 func TestRebuildOnOpen(t *testing.T) {
 	t.Parallel()
 	db := openTestDB(t)
+	t.Run("reject mismatched IDs before updating or rebuilding indexes", func(t *testing.T) {
+		opts := Options{Namespace: "mismatch"}
+		c, err := NewCollection[docV1](db, opts)
+		require.NoError(t, err)
+		require.NoError(t, c.Put(&docV1{ID: "a", Cat: "x"}))
+		require.NoError(t, db.Put(levisdb.PutOptions{Key: c.docKey("a"), Value: []byte(`{"ID":"b","Cat":"x"}`)}))
+		n, err := c.UpdateMany(Query{Args: ops{"cat": "x"}}, func(*docV1) error {
+			t.Fatal("callback received a document with the wrong ID")
+			return nil
+		})
+		assert.ErrorIs(t, err, ErrInvalidDocument)
+		assert.Zero(t, n)
+		_, err = NewCollection[docV2](db, opts)
+		assert.ErrorIs(t, err, ErrInvalidDocument)
+		assert.Zero(t, entryCount(t, db, opts.Namespace))
+	})
+
+	t.Run("drop an escaped map name and its metadata atomically", func(t *testing.T) {
+		type indexed struct {
+			ID string         `doc:"id,primary"`
+			M  map[string]int `doc:"a\x00b,index"`
+		}
+		opts := Options{Namespace: "escaped"}
+		c, err := NewCollection[indexed](db, opts)
+		require.NoError(t, err)
+		require.NoError(t, c.Put(&indexed{ID: "x", M: map[string]int{"k": 1}}))
+		seq := db.LatestSeq()
+		_, err = NewCollection[post](db, opts)
+		require.NoError(t, err)
+		assert.Empty(t, rawKeys(t, db, c.idxPrefix))
+		updates, err := db.GetUpdatesSince(seq)
+		require.NoError(t, err)
+		defer updates.Close()
+		require.True(t, updates.Next())
+		batch := updates.Batch()
+		require.Len(t, batch, 2)
+		assert.Equal(t, levisdb.EntryDeleteRange, batch[0].Kind)
+		assert.Equal(t, c.metaKey, batch[1].Key)
+	})
+
 	opts := Options{Namespace: "docs"}
 	idx := append(opts.key('i'), 0)
 	count := func(t *testing.T, prefix []byte) int {
@@ -430,6 +514,23 @@ func TestRebuildOnOpen(t *testing.T) {
 		page, err := d1.Find(Query{Args: ops{"cat": ""}})
 		require.NoError(t, err)
 		assert.Len(t, page.Docs, 2)
+	})
+
+	t.Run("a late duplicate clears the first backfill batch", func(t *testing.T) {
+		opts := Options{Namespace: "late-duplicate"}
+		c, err := NewCollection[docV1](db, opts)
+		require.NoError(t, err)
+		for i := range 257 {
+			require.NoError(t, c.Put(&docV1{ID: IntID(int64(i)), Mail: fmt.Sprint(i % 256)}))
+		}
+		_, err = NewCollection[docV2](db, opts)
+		require.ErrorIs(t, err, ErrDuplicate)
+		assert.Zero(t, entryCount(t, db, opts.Namespace))
+		c, err = NewCollection[docV1](db, opts)
+		require.NoError(t, err)
+		n, err := c.Count(Query{Sort: "cat"})
+		require.NoError(t, err)
+		assert.Equal(t, 257, n)
 	})
 
 	t.Run("removing every index drops all entries", func(t *testing.T) {
